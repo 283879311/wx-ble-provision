@@ -57,7 +57,17 @@
     </view>
 
     <view class="card">
-      <view class="hint">四个配置页相互独立；网络配网进行中时，其它配置页的写操作会暂缓（跨页互斥）。</view>
+      <view class="row between">
+        <view>
+          <view class="title">数据路由</view>
+          <view class="hint">UART1 / BLE / MQTT 六方向开关、位图保存与回读、回环和 MQTT 独占状态</view>
+        </view>
+        <button class="btn sm act primary" bindtap="goRoutes">进入</button>
+      </view>
+    </view>
+
+    <view class="card">
+      <view class="hint">五个配置页相互独立；网络配网进行中时，其它配置页的写操作会暂缓（跨页互斥）。</view>
     </view>
 
   </block>

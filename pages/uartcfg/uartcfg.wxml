@@ -21,7 +21,7 @@
       <view class="row between">
         <view>
           <view class="title">UART 探测</view>
-          <view class="hint">引脚由固件固定，只读；串口参数经 config.set(uart 域) 保存，子系统重应用、不整机重启</view>
+          <view class="hint">引脚由固件固定，只读；串口参数经 config.set(uart 域) 保存后设备延迟重启生效，页面会等待重连并回读驱动实际参数</view>
         </view>
         <button class="btn sm act primary" bindtap="onQuery" loading="{{querying}}"
           disabled="{{querying}}">{{querying ? '查询中' : '查询'}}</button>
@@ -87,10 +87,28 @@
       </view>
 
       <button class="btn primary block" bindtap="onSave" loading="{{saving}}"
-        disabled="{{saving}}">{{saving ? '保存中' : '保存 UART 配置'}}</button>
+        disabled="{{saving}}">{{saving ? '保存中/等待重启' : '保存 UART 配置（重启生效）'}}</button>
       <view wx:if="{{saveResult}}" class="ok-box mono" style="margin-top: 12rpx; white-space: pre-wrap;">{{saveResult}}</view>
       <view class="uart-status {{traceKind}}">{{trace}}</view>
-      <view class="hint">只下发与查询基线有差异的字段。改波特率/校验后设备按新参数重新初始化串口，接在串口上的外设必须同步改成相同参数，否则会收到乱码。</view>
+      <view class="hint">只下发与查询基线有差异的字段。保存后设备将按新参数重启；重启完成后本页自动重连、重新登录并回读保存值与驱动实际参数。接在串口上的外设需同步修改参数。</view>
+    </view>
+
+    <!-- 运行态（uart.runtime）：保存参数 / 驱动实际参数 / 序号 / 最近发送 -->
+    <view class="card">
+      <view class="row between">
+        <view>
+          <view class="title">运行状态</view>
+          <view class="hint">{{runtimeState}}</view>
+        </view>
+        <button class="btn sm act primary" bindtap="onRefreshRuntime" loading="{{runtimeRefreshing}}"
+          disabled="{{runtimeRefreshing || querying || saving}}">{{runtimeRefreshing ? '刷新中' : '刷新运行态'}}</button>
+      </view>
+      <view class="kv" wx:for="{{runtimeRows}}" wx:key="k">
+        <text class="k">{{item.k}}</text>
+        <text class="v mono {{item.tone === 'err' ? 'tone-err' : (item.tone === 'warn' ? 'tone-warn' : '')}}">{{item.v}}</text>
+      </view>
+      <view wx:if="{{runtimeRows.length === 0}}" class="hint">尚未读取 uart.runtime；点「查询」或「刷新运行态」读取。</view>
+      <view class="hint" style="margin-top: 8rpx;">驱动实际波特率可能存在时钟分频的轻微偏差（如 115201 对应 115200）；以 uart.runtime.active 与保存帧参数为准。</view>
     </view>
 
     <!-- 收发窗口：走 BLE DATA 通道 -->
@@ -140,7 +158,7 @@
         <button class="btn sm act primary" bindtap="onSend" loading="{{sending}}"
           disabled="{{sending}}">{{sending ? '发送中' : '发送'}}</button>
       </view>
-      <view class="hint">收发走 BLE DATA 通道。能否到达串口取决于设备数据面路由（data_route_uart1 / data_route_ble），固件默认 UART1↔BLE↔MQTT；若这里收发无反应，先去确认设备侧路由是否被改过。</view>
+      <view class="hint">收发走 BLE DATA 通道（基础 HEX/文本）。能否到达串口取决于数据路由；可在配置中心「数据路由」页读取/修改六方向路由并查看当前状态。</view>
     </view>
 
     <!-- 操作日志 -->

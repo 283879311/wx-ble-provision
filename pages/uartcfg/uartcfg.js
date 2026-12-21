@@ -2,6 +2,8 @@ const { ble, protocol } = require('../../utils/session');
 const { describe } = require('../../utils/errors');
 const { stamp } = require('../../utils/util');
 const busy = require('../../utils/busy');
+const { ensureLink } = require('../../utils/link');
+const { PARITY, parityIndex, parityValue, frameText, baudNear, buildRuntimeRows } = require('../../utils/uart_runtime');
 
 /**
  * UART 配置（配置中心 · 独立页）
@@ -10,8 +12,9 @@ const busy = require('../../utils/busy');
  * - 读 config.get(['uart'])：uart_baudrate / uart_data_bits / uart_stop_bits /
  *   uart_parity_mode（**字符串** none|even|odd）/ uart_rx_gpio / uart_tx_gpio
  * - 写 config.set(uart 域)：uart_baudrate(1..4000000) / uart_data_bits(5..8) /
- *   uart_stop_bits(1..2) / uart_parity_mode（**数字** 0|2|3）
- *   生效方式 = CFG_EFFECT_SUBSYS（串口子系统重应用，不整机重启）
+ *   uart_stop_bits(1..2) / uart_parity_mode（数值 0|2|3）
+ *   生效方式 = 保存后设备延迟重启；重连后回读 config.get(['uart']) 与 uart.runtime.active
+ * - 读 uart.runtime：保存参数、驱动实际参数、RX/TX 序号及最近发送信息
  * - RX/TX 引脚由固件固定，不可配置，只做展示
  *
  * 注意读写不对称：parity 读出来是字符串、写进去必须是数字，这里统一在
@@ -24,22 +27,8 @@ const busy = require('../../utils/busy');
 const BAUDS = [9600, 19200, 38400, 57600, 74880, 115200, 230400, 460800, 921600];
 const DATA_BITS = [5, 6, 7, 8];
 const STOP_BITS = [1, 2];
-/** parity：固件写侧是数字枚举，读侧是字符串 */
-const PARITY = [
-  { label: 'None', text: 'none', value: 0 },
-  { label: 'Even', text: 'even', value: 2 },
-  { label: 'Odd', text: 'odd', value: 3 },
-];
-
 const FMT_KEY = 'uart_console_fmt_v1';
 const RX_CAP = 2048; // 接收缓冲上限（字节）；控制台只做人工观察，不做长期留档
-
-function parityIndex(text) {
-  for (let i = 0; i < PARITY.length; i++) {
-    if (PARITY[i].text === text) return i;
-  }
-  return 0;
-}
 
 /** UTF-8 解码（小程序环境没有可靠的 TextDecoder，自己实现，非法字节用 · 代替） */
 function utf8Decode(bytes) {
@@ -159,6 +148,10 @@ Page({
     sending: false,
 
     saveResult: '',
+    runtimeRows: [],
+    runtimeRefreshing: false,
+    runtimeState: '运行态尚未读取',
+    runtimeKind: '',
     trace: '等待加载 UART 配置…',
     traceKind: '',
 
@@ -238,47 +231,115 @@ Page({
 
   /* ---------------- UART 配置：查询 ---------------- */
 
+  async _fetchUartState() {
+    const cfg = await protocol.configGet(['uart']);
+    const u = (cfg && cfg.uart) || null;
+    let rt = null;
+    let rtErr = null;
+    try {
+      rt = await protocol.uartRuntime();
+    } catch (e) {
+      rtErr = describe(e);
+    }
+    return { u: u, rt: rt, rtErr: rtErr };
+  },
+
+  _applyUartConfig(u) {
+    if (!u || u.uart_baudrate === undefined) return false;
+    const baud = Number(u.uart_baudrate) || 0;
+    const bits = Number(u.uart_data_bits) || 8;
+    const stop = Number(u.uart_stop_bits) || 1;
+    const pIdx = parityIndex(u.uart_parity_mode);
+    const inList = BAUDS.indexOf(baud);
+    const isCustom = inList < 0;
+    this.setData({
+      rxGpio: 'GPIO' + (u.uart_rx_gpio !== undefined ? u.uart_rx_gpio : '-'),
+      txGpio: 'GPIO' + (u.uart_tx_gpio !== undefined ? u.uart_tx_gpio : '-'),
+      baudIndex: isCustom ? BAUDS.length : inList,
+      customBaud: isCustom ? String(baud) : '',
+      isCustomBaud: isCustom,
+      dataBitsIndex: Math.max(0, DATA_BITS.indexOf(bits)),
+      stopBitsIndex: Math.max(0, STOP_BITS.indexOf(stop)),
+      parityIndex: pIdx,
+    });
+    this._baseline = { baud: baud, dataBits: bits, stopBits: stop, parity: pIdx };
+    this._loaded = true;
+    return true;
+  },
+
+  _applyRuntime(rt, rtErr, u) {
+    this._runtime = rt || null;
+    this.setData({
+      runtimeRows: buildRuntimeRows(u, rt, rtErr),
+      runtimeState: rtErr ? '运行态读取失败：' + rtErr.text : (rt ? '已读取设备运行态' : '运行态尚未读取'),
+      runtimeKind: rtErr ? 'err' : (rt ? 'ok' : ''),
+    });
+  },
+
   async onQuery() {
-    if (this.data.querying || busy.isBusy()) return;
+    if (this.data.querying || this.data.saving || busy.isBusy()) return;
     this.setData({ querying: true, saveResult: '' });
     try {
-      const cfg = await protocol.configGet(['uart']);
-      const u = (cfg && cfg.uart) || {};
-      if (u.uart_baudrate === undefined) {
+      const state = await this._fetchUartState();
+      const u = state.u;
+      if (!u || u.uart_baudrate === undefined) {
         this.setData({ querying: false, trace: '设备未返回 uart 域（固件版本过旧）', traceKind: 'err' });
         this.log('err', 'config.get(uart) 返回中没有 uart 域');
         return;
       }
-      const baud = Number(u.uart_baudrate) || 0;
-      const bits = Number(u.uart_data_bits) || 8;
-      const stop = Number(u.uart_stop_bits) || 1;
-      const pIdx = parityIndex(u.uart_parity_mode);
-
-      const inList = BAUDS.indexOf(baud);
-      const isCustom = inList < 0;
-
+      this._applyUartConfig(u);
+      this._applyRuntime(state.rt, state.rtErr, u);
       this.setData({
         querying: false,
-        rxGpio: 'GPIO' + (u.uart_rx_gpio !== undefined ? u.uart_rx_gpio : '-'),
-        txGpio: 'GPIO' + (u.uart_tx_gpio !== undefined ? u.uart_tx_gpio : '-'),
-        baudIndex: isCustom ? BAUDS.length : inList,
-        customBaud: isCustom ? String(baud) : '',
-        isCustomBaud: isCustom,
-        dataBitsIndex: Math.max(0, DATA_BITS.indexOf(bits)),
-        stopBitsIndex: Math.max(0, STOP_BITS.indexOf(stop)),
-        parityIndex: pIdx,
-        trace: '已加载设备当前 UART 配置',
-        traceKind: 'ok',
+        trace: '已加载设备当前 UART 保存参数' + (state.rtErr ? '；运行态读取失败' : '与运行态'),
+        traceKind: state.rtErr ? 'err' : 'ok',
       });
-      /* 基线 = 设备当前值，保存时只发有差异的字段 */
-      this._baseline = { baud: baud, dataBits: bits, stopBits: stop, parity: pIdx };
-      this._loaded = true;
-      this.log('sys', 'config.get(uart)：baud=' + baud + ' data=' + bits + ' stop=' + stop +
-        ' parity=' + PARITY[pIdx].text + ' rx=GPIO' + u.uart_rx_gpio + ' tx=GPIO' + u.uart_tx_gpio);
+      this.log('sys', 'config.get(uart)：baud=' + u.uart_baudrate + ' data=' + u.uart_data_bits +
+        ' stop=' + u.uart_stop_bits + ' parity=' + PARITY[parityIndex(u.uart_parity_mode)].text +
+        ' rx=GPIO' + u.uart_rx_gpio + ' tx=GPIO' + u.uart_tx_gpio);
+      if (state.rtErr) {
+        this.log('err', 'uart.runtime 失败 [' + state.rtErr.code + '] ' + state.rtErr.text);
+      } else {
+        const rt = state.rt || {};
+        const active = rt.active || {};
+        this.log('sys', 'uart.runtime：saved=' + (rt.baudrate !== undefined ? rt.baudrate : '-') + ' ' + (rt.frame || '-') +
+          ' active=' + (active.baudrate !== undefined ? active.baudrate + ' ' + (active.frame || '-') : 'null') +
+          ' rx_seq=' + (rt.rx_sequence !== undefined ? rt.rx_sequence : '-') +
+          ' tx_seq=' + (rt.tx_sequence !== undefined ? rt.tx_sequence : '-'));
+      }
     } catch (err) {
       const d = describe(err);
       this.setData({ querying: false, trace: '查询失败：' + d.text, traceKind: 'err' });
       this.log('err', 'config.get(uart) 失败 [' + d.code + '] ' + d.text);
+      wx.showToast({ title: d.text, icon: 'none' });
+    }
+  },
+
+  async onRefreshRuntime() {
+    if (this.data.runtimeRefreshing || this.data.querying || this.data.saving || busy.isBusy()) return;
+    if (!this.data.ready || !this.data.loggedIn) return;
+    this.setData({ runtimeRefreshing: true });
+    try {
+      const rt = await protocol.uartRuntime();
+      const saved = this._baseline ? {
+        uart_baudrate: this._baseline.baud,
+        uart_data_bits: this._baseline.dataBits,
+        uart_stop_bits: this._baseline.stopBits,
+        uart_parity_mode: PARITY[this._baseline.parity].text,
+      } : null;
+      this._applyRuntime(rt, null, saved);
+      this.setData({ runtimeRefreshing: false, runtimeState: '已刷新设备运行态', runtimeKind: 'ok' });
+      this.log('sys', 'uart.runtime 刷新：rx_seq=' + (rt.rx_sequence !== undefined ? rt.rx_sequence : '-') +
+        ' tx_seq=' + (rt.tx_sequence !== undefined ? rt.tx_sequence : '-'));
+    } catch (err) {
+      const d = describe(err);
+      this.setData({
+        runtimeRefreshing: false,
+        runtimeRows: buildRuntimeRows(null, null, d),
+        runtimeState: '运行态读取失败：' + d.text,
+        runtimeKind: 'err',
+      });
+      this.log('err', 'uart.runtime 失败 [' + d.code + '] ' + d.text);
       wx.showToast({ title: d.text, icon: 'none' });
     }
   },
@@ -320,6 +381,102 @@ Page({
 
   /* ---------------- UART 配置：保存 ---------------- */
 
+  async _waitForDisconnect(timeoutMs) {
+    const started = Date.now();
+    while (ble.connected && Date.now() - started < timeoutMs) {
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    return !ble.connected;
+  },
+
+  async _relinkOnce(reason, target) {
+    this.log('sys', reason + '，尝试自动重连…');
+    try {
+      if (ble.connected) await ble.disconnect();
+    } catch (e) { /* 已断则忽略 */ }
+    const cred = protocol.credentials || {};
+    const t = target || ble.lastTarget() || { deviceId: ble.deviceId, name: ble.deviceName };
+    const r = await ensureLink(ble, protocol, {
+      target: { deviceId: t.deviceId || ble.deviceId, name: t.name || ble.deviceName },
+      username: cred.username,
+      password: cred.password,
+    });
+    if (r.ok && r.loggedIn) {
+      this.log('sys', '自动重连成功并重新登录（' + r.ms + 'ms）');
+      this.setData({ ready: true, loggedIn: true });
+      return true;
+    }
+    this.log('err', '自动重连失败（stage=' + r.stage + '）：' + (r.error || r.code || '未知原因'));
+    return false;
+  },
+
+  async _waitRebootAndVerify(v, resp, target) {
+    this.setData({ trace: '配置已保存，设备重启生效中，等待断开与重连…', traceKind: '' });
+    this.log('sys', 'config.set(uart) 已受理（restart_required=true），等待设备重启…');
+    const down = await this._waitForDisconnect(15000);
+    if (!down) this.log('sys', '15s 内未观察到 BLE 断链事件，继续尝试重连与回读');
+    const rl = await this._relinkOnce('设备重启后', target);
+    if (!rl) {
+      this.setData({
+        saving: false,
+        trace: '设备已重启但自动重连未成功；配置大概率已写入，请手动重连后点「查询」核对',
+        traceKind: 'err',
+        saveResult: 'saved=' + (resp && resp.saved ? 'true' : 'false') +
+          ' · restart_required=' + (resp && resp.restart_required ? 'true' : 'false'),
+      });
+      return;
+    }
+    try {
+      const state = await this._fetchUartState();
+      const u = state.u;
+      if (!u || u.uart_baudrate === undefined) throw new Error('重启后 config.get 未返回 uart 域');
+      this._applyUartConfig(u);
+      this._applyRuntime(state.rt, state.rtErr, u);
+      const savedOk = Number(u.uart_baudrate) === v.baud &&
+        Number(u.uart_data_bits) === v.dataBits &&
+        Number(u.uart_stop_bits) === v.stopBits &&
+        parityIndex(u.uart_parity_mode) === v.parity;
+      const rt = state.rt;
+      const active = rt && rt.active;
+      const frameOk = !!(rt && rt.runtime_available && rt.driver_installed && active &&
+        Number(active.data_bits) === v.dataBits && Number(active.stop_bits) === v.stopBits &&
+        Number(active.parity) === PARITY[v.parity].value);
+      const baudOk = !!(active && baudNear(Number(active.baudrate), v.baud));
+      const activeOk = frameOk && baudOk;
+      const line = 'saved=' + (resp && resp.saved ? 'true' : 'false') +
+        ' · applied=' + (resp && resp.applied ? 'true' : 'false') +
+        ' · restart_required=' + (resp && resp.restart_required ? 'true' : 'false') +
+        ' · changed=[' + ((resp && resp.changed && resp.changed.join('、')) || Object.keys(v.patch || {}).join('、') || '无') + ']' +
+        ' · 重启后回读 ' + (savedOk ? '一致' : '不一致') +
+        ' · 驱动实际 ' + (active ? frameText(active) : '不可用') +
+        (activeOk ? '（一致）' : (rt && rt.runtime_available && active ? '（需检查）' : ''));
+      this.setData({
+        saving: false,
+        saveResult: line,
+        trace: savedOk && activeOk
+          ? '重启后回读成功：配置已保存，驱动实际参数与保存值一致'
+          : '重启后回读完成，但' + (!savedOk ? '保存值不一致' : '驱动实际参数未确认一致') + '，请检查运行态',
+        traceKind: savedOk && activeOk ? 'ok' : 'err',
+      });
+      this.log('sys', '重启后回读：config.get uart=' + frameText({
+        baudrate: u.uart_baudrate,
+        data_bits: u.uart_data_bits,
+        stop_bits: u.uart_stop_bits,
+        parity: parityValue(u.uart_parity_mode),
+      }) + '；uart.runtime active=' + (active ? frameText(active) : 'null'));
+    } catch (err) {
+      const d = describe(err);
+      this.setData({
+        saving: false,
+        trace: '重启后回读失败：' + d.text + '；请点「查询」重试',
+        traceKind: 'err',
+        saveResult: 'saved=' + (resp && resp.saved ? 'true' : 'false') +
+          ' · restart_required=' + (resp && resp.restart_required ? 'true' : 'false'),
+      });
+      this.log('err', '重启后回读失败 [' + d.code + '] ' + d.text);
+    }
+  },
+
   async onSave() {
     if (this.data.saving || busy.isBusy()) return;
     const v = this.formValues();
@@ -333,33 +490,34 @@ Page({
     if (!baseline || v.baud !== baseline.baud) patch.uart_baudrate = v.baud;
     if (!baseline || v.dataBits !== baseline.dataBits) patch.uart_data_bits = v.dataBits;
     if (!baseline || v.stopBits !== baseline.stopBits) patch.uart_stop_bits = v.stopBits;
-    /* 固件写侧要数字枚举 0/2/3，不能把 "none"/"even"/"odd" 发下去 */
+    /* 固件写侧兼容数字枚举 0/2/3；读侧仍按字符串显示 */
     if (!baseline || v.parity !== baseline.parity) patch.uart_parity_mode = PARITY[v.parity].value;
     if (Object.keys(patch).length === 0) {
       wx.showToast({ title: '没有要保存的修改', icon: 'none' });
       return;
     }
 
+    const target = { deviceId: ble.deviceId, name: ble.deviceName };
     this.setData({ saving: true, saveResult: '' });
     this.log('sys', 'config.set(uart)：' + Object.keys(patch).join('、'));
     try {
       const resp = await protocol.configSet(patch);
       const changed = resp && resp.changed ? resp.changed.join('、') : '';
-      const line =
-        'saved=' + (resp && resp.saved ? 'true' : 'false') +
+      if (resp && (resp.restart_required === true || resp.effect === 'reboot')) {
+        await this._waitRebootAndVerify(Object.assign({ patch: patch }, v), resp, target);
+        return;
+      }
+      if (!resp || resp.saved === false) throw new Error('设备未确认保存成功');
+      const state = await this._fetchUartState();
+      if (!state.u || state.u.uart_baudrate === undefined) throw new Error('回读未返回 uart 域');
+      this._applyUartConfig(state.u);
+      this._applyRuntime(state.rt, state.rtErr, state.u);
+      const line = 'saved=' + (resp && resp.saved ? 'true' : 'false') +
         ' · applied=' + (resp && resp.applied ? 'true' : 'false') +
         ' · restart_required=' + (resp && resp.restart_required ? 'true' : 'false') +
         ' · changed=[' + (changed || '无') + ']';
-      /* 保存成功后基线跟进到已下发值：连点两次「保存」不应重复下发同一份差异 */
-      if (!resp || resp.saved !== false) {
-        this._baseline = { baud: v.baud, dataBits: v.dataBits, stopBits: v.stopBits, parity: v.parity };
-      }
-      this.setData({ saving: false, saveResult: line, trace: '配置已受理（串口子系统重应用）', traceKind: 'ok' });
-      this.log('sys', 'config.set(uart) 完成：' + line);
-      /* 串口重应用后回读一次，确认设备侧真的按新参数生效 */
-      setTimeout(() => {
-        if (this.data.ready && this.data.loggedIn && !this.data.querying) this.onQuery();
-      }, 1200);
+      this.setData({ saving: false, saveResult: line, trace: '配置已保存并回读', traceKind: 'ok' });
+      this.log('sys', 'config.set(uart) 完成并回读：' + line);
     } catch (err) {
       const d = describe(err);
       this.setData({ saving: false, trace: '保存失败：' + d.text, traceKind: 'err' });

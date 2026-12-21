@@ -1,8 +1,8 @@
-# IotHub BLE 配网小程序
+# IotHub BLE 配网与固件功能验证工具（微信小程序）
 
-按固件仓当前 `contract/v1/` 与[BLE 微信小程序交互协议](https://github.com/283879311/iothub/blob/main/docs/protocol/BLE微信小程序交互协议_T4_2026-10-24.md)实现的微信小程序：BLE 扫描 → 连接 → 订阅 → 登录 → Wi-Fi 扫描 → 试连 → apply → 确认上线，并内置一份可跑的 T4 验收自检。
+面向固件 v1 Contract 的微信小程序工具，定位为**固件功能验证与内部调试工具**：BLE 扫描 → 连接 → 订阅 → 登录 → Wi-Fi 扫描 → 试连 → apply → 确认上线，并覆盖配置中心（网络/MQTT/BLE/UART/数据路由）、运行态回读和基础 DATA 收发调试。
 
-面向固件 `feature/shared-config-cmd`（STA-only，AP 配置 schema 已删除）。
+当前阶段以功能补齐后进入维护状态；固件完整自动化测试、真机验收脚本和历史缺陷证据保留在固件仓，不在小程序重复建设。STA-only，AP 配置 schema 已删除。
 
 项目协作与授权规则见 [AGENTS.md](AGENTS.md)；专项文档和验收记录见 [docs/README.md](docs/README.md)。
 
@@ -11,9 +11,9 @@
 | 页面 | 作用 |
 | --- | --- |
 | 设备 | 扫描（只认本窗口广播）、连接、特征解析结果与属性、`device.info`、`auth.login`、断连重连 |
-| 配置 | 配置中心：四个独立子页入口——网络配置（`network.status` 判读、Wi-Fi 扫描配网、诊断导出、profile 清理）、MQTT 配置（服务器查询与配置）、BLE 配置（状态查询与判读，固件只读）、UART 配置（串口参数读写 + DATA 通道收发窗口）；联网失败时网络配置页直接当救援通道用 |
+| 配置 | 配置中心：网络配置（`network.status` 判读、Wi-Fi 扫描配网、诊断导出、profile 清理）、MQTT 配置（服务器查询与配置）、BLE 配置（状态查询与判读，固件只读）、UART 配置（参数读写、运行态回读 + 基础 DATA 收发窗口）、数据路由（六方向开关与位图回读）；联网失败时网络配置页直接当救援通道用 |
 | 验收 | 统一验收中心：T4 15 项功能自检（10 自动 + 3 人工 + 2 重复性）+ T5 长稳韧性（soak/M1 取证），页内模块切换、同一套报告规范 |
-| 调试 | 原始 JSON 命令（含 v0 `config.set` 静态 IP 预置）、分片统计、DATA 回环逐字节比对 |
+| 调试 | v1 原始 JSON 命令（含 `config.get(datapipe)` / `uart.runtime` 等预设）、分片统计、DATA 回环逐字节比对 |
 
 ## 目录
 
@@ -29,6 +29,8 @@ utils/
   link.js       一键拉起链路：扫描 → 连接 → 发现 → 订阅 → 登录
   provision.js  配网状态机
   netdiag.js    网络诊断：运行态 SSID 判读、证据导出、profile 清理
+  data_routes.js 三通道六方向位图换算与部分 patch（保留未编辑位）
+  uart_runtime.js UART 保存参数 / 驱动实际参数 / 收发序号 / 最近发送显示
   acceptance.js 验收自检（纯逻辑，可在 Node 下跑）
   accept-core.js 验收中心共享逻辑：链路状态/自动连接登录/报告元信息（T4/T5/压测共用）
   accept-store.js 验收结果摘要（只存计数，不存报告全文）
@@ -40,9 +42,11 @@ utils/
   util.js       时间戳、幂等键、RSSI/auth 文案、UUID 缩写
 pages/{index,provision,accept,console}      provision=配置中心 hub，accept=验收中心 hub
 pages/{t4,t5,stress}                         验收中心三个子页：功能自检 / 长稳韧性 / 传输压测
-pages/{netcfg,mqttcfg,blecfg,uartcfg}       配置中心四个独立子页：网络 / MQTT / BLE / UART
+pages/{netcfg,mqttcfg,blecfg,uartcfg,routes} 配置中心五个独立子页：网络 / MQTT / BLE / UART / 数据路由
 tools/uart_bridge.py                         电脑侧回显/监听/灌流桥（零第三方依赖）
 tools/gen_vectors.py                         生成跨语言帧测试向量与灌流样本
+_verify/contract-selftest.js                 协议契约镜像与派生数据自检
+_verify/basic-selftest.js                    PC-02/03 路由、UART 运行态与重启回读基础自测
 ```
 
 ## 运行
@@ -134,21 +138,30 @@ last_disconnect=none（正常（当前无断开原因））
 ## MQTT 服务器配置与查询（配置中心 · MQTT 配置页）
 
 - **查询**：`config.get(['mqtt'])` + `network.status` 一并取回——配置段 `mqtt_backend/mqtt_host/mqtt_port/mqtt_use_tls/mqtt_token_set`，运行态 `connected/publish_count/outbox/last_error` 与 `mqtt_connected/mqtt_last_error`。查完回填表单（token 只回显「已设置」）。
-- **配置**：`config.set` mqtt 域（`protocol.configSet` v1 通用封装）。固件语义：`mqtt_backend/mqtt_host/mqtt_token` 留空=保留原值（empty_keeps），`mqtt_port` 1–65535，`mqtt_use_tls` 布尔，`token_clear=true` 清已存 token；生效=子系统重连（`applied=true`、不整机重启）。
+- **配置**：仅走 v1 `config.set` mqtt 域（`protocol.configSet` 通用封装；已删除 v0 降级重试）。固件语义：`mqtt_backend/mqtt_host/mqtt_token` 留空=保留原值（empty_keeps），`mqtt_port` 1–65535，`mqtt_use_tls` 布尔，`token_clear=true` 清已存 token；生效=子系统重连（`applied=true`、不整机重启）。
 - **backend 三选项（与固件 `mqtt.c` 对齐）**：`tb_cloud`（ThingsBoard 云，固件默认）、`tb_selfhost`（自建 ThingsBoard，两者都走 `v1/devices/me/*` 主题）、`custom`（通用自定义，走 `iothub/telemetry` 等通用主题；固件对非 tb_* 值统一按此处理）。下拉选择，设备侧未知值显示为 custom 但未主动改动前不会下发（不覆盖原值）。
 - **口令小眼睛**：配网页两个口令输入框（弹窗 + 底部表单）均带可见切换（SVG 眼睛图标，掩码/明文）；记忆口令预填时弹窗不自动抬键盘。
 - **回填口径**：只有本机之前配网成功过的 SSID 才会自动回填口令（`utils/pwstore.js`）；设备侧「已保存 profile」不等于本机有口令记忆——口令在设备侧不可读，此时弹窗会提示手动输入。
 - **保守策略**：保存只下发与查询基线有差异的字段（未查询时只发非空输入，绝不主动发 `mqtt_use_tls=false` 误关 TLS）；token 与 token_clear 互斥；token 在请求日志与流程日志中由 `redactBody` 自动脱敏。
 - **保存后**：显示统一事务字段 `saved/applied/restart_required/changed`，约 2.5s 自动复查运行态——保存只表示配置已受理，连接结果以查询的运行态为准。
 
+## 数据路由配置（配置中心 · 数据路由页）
+
+- **读取**：显式请求 `config.get(['datapipe'])`（省略 `domains` 不返回该域），解析 `saved/effective` 中 `data_route_uart1/data_route_ble/data_route_mqtt` 三个目的位图；目的位 UART1=1、BLE=2、MQTT=4。
+- **六方向开关**：以表格展示 UART1 / BLE / MQTT 三个来源到另外两个目的的方向开关；只修改有变化的来源字段。
+- **保留未编辑位**：保存时只下发发生变化的 `data_route_*` 字段，且在该字段中只拨动开关对应的目的位，自位/其它未展示位保持设备原 saved 位图中的值。
+- **状态显示**：同时展示 `saved`、`effective` 位图文本、`loopback`（回环）和 `mqtt_exclusive`（MQTT 独占 UART1）状态；回环中保存值与生效值不一致时给出提示，退出回环后恢复保存路由。
+- **保存与回读**：`config.set` 成功后立即再次读取 `datapipe` 核对保存位图；不匹配则报错。路由切换会使受影响来源的旧排队数据失效，页面提示按帧边界操作，不承诺端到端可靠交付。
+
 ## UART 配置（配置中心 · UART 配置页）
 
-- **探测**：`config.get(['uart'])` 取回 `uart_baudrate / uart_data_bits / uart_stop_bits / uart_parity_mode / uart_rx_gpio / uart_tx_gpio`。RX/TX 引脚由固件固定（`app_uart_rx_gpio()/app_uart_tx_gpio()`），只读展示。
-- **配置**：`config.set` uart 域，`uart_baudrate` 1–4,000,000、`uart_data_bits` 5–8、`uart_stop_bits` 1–2、`uart_parity_mode` 数字枚举 `0(none)/2(even)/3(odd)`；生效=串口子系统重应用（`applied=true`、不整机重启）。
-- **读写不对称（易踩）**：`config.get` 的 `uart_parity_mode` 是**字符串** `none/even/odd`，`config.set` 却只收**数字** `0/2/3`。页面用一张 parity 表做双向映射，保存时发数字，避免把 `even` 发下去被固件判非法。
-- **波特率**：下拉给常用值（9600–921600）+「自定义」；设备侧值不在表内时自动落到自定义并回填原值，保存前按 1–4,000,000 校验。
-- **收发窗口**：走 BLE DATA 通道（`DATA_RX` 写 / `DATA_TX` 通知），与命令通道分离。接收按 Plain（UTF-8 解码）/ Hex（每行 32 字节）渲染，缓冲上限 2048B；发送支持 Plain（UTF-8 编码）与 Hex（忽略空白、按字节配对，奇位数/非法字符直接拦下）。收发显示与发送编码是**本机偏好**，存 `uart_console_fmt_v1`，设备侧无对应配置。
-- **路由前提**：能否真正到达串口取决于设备数据面路由 `data_route_uart1 / data_route_ble`（固件默认 UART1↔BLE↔MQTT）。该字段不在 `config.get` 里，页面无法回读，只提示排查方向；收发无反应时先确认设备侧路由没被改过。
+- **探测**：`config.get(['uart'])` 取回 `uart_baudrate / uart_data_bits / uart_stop_bits / uart_parity_mode / uart_rx_gpio / uart_tx_gpio`；RX/TX 引脚由固件固定，只读展示。
+- **配置**：`config.set` uart 域，`uart_baudrate` 1–4,000,000、`uart_data_bits` 5–8、`uart_stop_bits` 1–2、`uart_parity_mode` 数值枚举 `0(none)/2(even)/3(odd)`；**保存值变化后设备返回 `restart_required=true`/`effect=reboot` 并延迟重启生效**，页面等待 BLE 断开、设备重新广播后自动重连、重新登录，再回读 `config.get(['uart'])` 与 `uart.runtime.active`；回读一致才更新基线并提示成功（波特率允许约 1–2% 的时钟分频偏差，如 115201 对 115200）。
+- **读写不对称（易踩）**：`config.get` 的 `uart_parity_mode` 是字符串 `none/even/odd`，`config.set` 发数字 `0/2/3`；页面用 parity 表双向映射。
+- **波特率**：下拉常用值（9600–921600）+「自定义」；设备侧值不在表内自动回填原值，保存前按 1–4,000,000 校验。
+- **运行状态**：页面读取 `uart.runtime`，显示保存参数、`active` 驱动实际参数、`driver_installed/last_apply_error`、`rx_sequence`/`tx_sequence` 以及最近发送信息（字节数/编码/预览/时间）；支持单独「刷新运行态」。
+- **基础收发**：走 BLE DATA 通道（`DATA_RX` 写 / `DATA_TX` 通知），提供 Plain/Hex 显示与发送；接收缓冲上限 2048B（只做基础观察，超限丢最旧），发送输入单行上限 255 字符；本机格式偏好存 `uart_console_fmt_v1`。4096B 长消息、压力测试和大规模收发由固件自动化覆盖，本工具不再扩展。
+- **路由前提**：能否到达串口取决于数据路由；在配置中心「数据路由」页查看/修改，页面提示当前路由状态。
 - **口径**：DATA 是裸字节通道，无帧头/序号/ACK/重传，收发成功只代表字节已写入链路，不代表对端业务已处理。
 
 ## 验收自检怎么用
@@ -209,43 +222,26 @@ last_disconnect=none（正常（当前无断开原因））
 - 链路不加密、不配对，token 是应用层鉴权，明文链路上可被本机嗅探。
 - Android 上 `closeBLEConnection` 后立刻重连，系统可能复用同一条 ACL 链路：外设收不到断连事件，连接级 token 也就不会作废。这时「旧 token 仍被接受」是**测试没断成**，不是固件问题。
 - 因此本项的取证只认**设备侧信号**：断开后等外设重新广播（固件收到断连才会 `restart_advertising`）。等待窗口本身也让 ACL 自然超时（连接参数 supervision 6s），避免立刻重连又把它续上。
-- 管理凭据和 Wi-Fi 口令只存内存，不写 storage、不进日志；主动断开时连凭据一起清掉。
+- 管理凭据和 Wi-Fi 口令默认仅内存；勾选「记住密码」/配网成功后按 `utils/credstore.js`、`utils/pwstore.js` 策略写本机 storage，均不进入日志/报告；主动断开清内存凭据。
 - DATA 通道没有帧头/序号/ACK/重传，**只签收功能与边界，未签收端到端可靠性**。
 - 隐藏 SSID（空 SSID）无法从列表选择。
 - WPA2-企业 / WPA3 是否可用取决于设备侧支持，列表只做「需设备支持」提示。
-- 未做 `config.set` + `effect:"reboot"` 后的自动重连；静态 IP 产线配置走调试页的 v0 `config.set` 预置手发。
+- UART 与静态 IP 改参按 `restart_required` 等待重启并自动重连回读；当前固件已删除 v0 协议入口，客户端不再提供 v0 降级/预置。工具进入维护模式，不新增 MQTT/TB 客户端直连、实时统计图表、数据导出/历史、高并发压测页面或界面重构。
 
 ## 回归测试（Node，无需真机）
 
-**测试资产位置说明**：以下脚本位于相邻工作区目录 `../_verify/`，不在本仓 Git 跟踪树中；从干净克隆直接执行这些命令前，必须先确认该外部目录已由对应工作区提供。当前仓库不保证这些脚本在所有开发环境中存在，也不把外部目录内容作为本仓提交的一部分。下列项目数/断言数是文档记录值，不代表本次已执行或当前 HEAD 的最新结果；执行时以脚本实际输出为准。
-
-`../_verify/` 下用 `wx` 桩驱动真实收发：
+本仓保留两份维护中的 Node 自检入口（不连接设备、不修改源码）：
 
 ```bash
-node ../_verify/ble-selftest.js          # 传输层 + 命令层 36 项
-node ../_verify/provision-selftest.js    # 配网状态机 12 项
-node ../_verify/acceptance-selftest.js   # 验收自检 15 项（带设备模拟器）104 项断言
-node ../_verify/link-selftest.js         # 断开态自动连接/登录 35 项
-node ../_verify/page-accept-selftest.js  # 验收中心 hub + T4 断开态流程 + T5 子页 34 项
-node ../_verify/netdiag-selftest.js      # 网络判读/回退识别/诊断导出/profile 清理 66 项
-node ../_verify/page-provision-selftest.js # 配置中心 hub + 网络/MQTT/BLE/UART 配置页 105 项
-node ../_verify/t5-selftest.js             # T5 韧性测试器 41 项
-node ../_verify/pframe-selftest.js         # 帧协议冻结：跨语言向量 + 流解析 + 结算口径 84 项
-node ../_verify/stress-selftest.js         # 压测引擎：三模式/丢帧/乱序/断链/收尾三态 94 项
-node ../_verify/page-stress-selftest.js    # 压测页面：帧长换算/对端命令/报告格式 37 项
+node _verify/contract-selftest.js   # contract/v1 镜像、data.js 派生、配网终态/cleanup_state 契约
+node _verify/basic-selftest.js      # 路由位图/页面流程、UART 运行态、v1 协议封装与重启回读
 ```
 
-### 帧协议门禁（PST v1）
+说明：
 
-`utils/pframe.js` 是压测帧的唯一实现，电脑侧对应 `tools/uart_bridge.py`。
-
-```bash
-cd tools
-python3 gen_vectors.py           # 生成 ../_verify/pframe-vectors.json + pframe-flood.bin
-python3 gen_vectors.py --check   # 校验产物与当前实现是否一致（改一端必红）
-```
-
-向量含 8 条 CRC、45 条 LCG（含 seq=2e9 精度边界）、21 条帧，以及一段真实 `mode_flood` 输出的 4028B 字节流。改任一端编码后必须重新生成并跑 `pframe-selftest.js`，否则跨语言一致性无声失守。
+- `contract/v1` 仍是固件仓镜像；改契约先在固件仓完成并同步，再运行 `node tools/gen_contract_data.js` 和两份自检。
+- 旧的外部 `../_verify/` 脚本不属于当前仓库提交，也不再作为维护入口；历史测试材料/证据继续保留，但其中旧的 v0 假设不再适用。
+- 验收中心（T4/T5/stress 等）保留为历史验证/授权调试页面，本阶段不扩展；必要的整机功能验收见固件仓任务记录。
 
 ## T5 长稳韧性测试（验收页 · T5 模块）
 

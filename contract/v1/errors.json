@@ -59,7 +59,7 @@
     { "code": "trial_invalid", "scope": "both", "class": "state", "action": "reprovision", "note": "试用会话过期（300s）或已拆链" },
     { "code": "cancelled", "scope": "both", "class": "state", "action": "none" },
     { "code": "expired", "scope": "both", "class": "state", "action": "reprovision", "note": "accepted 45s / got_ip 300s 到期；终态集合成员（客户端必须处理）" },
-    { "code": "guard_rejected", "scope": "shell", "class": "state", "action": "none", "note": "静态 IP 锁定等策略门（见 static_ip_pinned）" },
+    { "code": "guard_rejected", "scope": "shell", "class": "state", "action": "none", "note": "静态 IP 锁定等策略门（见 static_ip_pinned）。DP-03 中 MQTT 独占 UART1 时 BLE uart.send 返回此码，未写串口。读取 datapipe 并确认路由，不自动重试。" },
 
     { "code": "wrong_password", "scope": "op", "class": "op_terminal", "action": "fix_credentials", "note": "无线层实测=4WAY_HANDSHAKE_TIMEOUT(15/202/2)、关联成功但密钥协商失败" },
     { "code": "ap_not_found", "scope": "op", "class": "op_terminal", "action": "rescan", "note": "对应 reason 201/203" },
@@ -67,7 +67,7 @@
     { "code": "wifi_scan_failed", "scope": "op", "class": "op_terminal", "action": "retry", "note": "候选预扫描两次失败，未进入连接" },
     { "code": "cleanup_failed", "scope": "op", "class": "op_terminal", "action": "check_device" },
     { "code": "rollback_failed", "scope": "op", "class": "op_terminal", "action": "check_device" },
-    { "code": "storage_failed", "scope": "op", "class": "op_terminal", "action": "check_device" },
+    { "code": "storage_failed", "scope": "both", "class": "op_terminal", "action": "check_device" },
     { "code": "apply_failed", "scope": "op", "class": "op_terminal", "action": "check_device" },
     { "code": "verify_timeout", "scope": "op", "class": "op_terminal", "action": "retry_once_then_check_network", "note": "验证等待 25s 上限到期" },
     { "code": "internet_unverified", "scope": "op", "class": "op_terminal", "action": "change_network", "note": "拿到 IP 但 broker 路径不通；已自动回滚" },
