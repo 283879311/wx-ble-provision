@@ -155,33 +155,6 @@ Page({
   onMqttClearTokenChange(e) { this.setData({ 'mqttForm.clearToken': !!e.detail.value }); },
 
   /**
-   * 写入：v1 config.set 优先（10-25 固件源码口径：mqtt 域 v1 可写）。
-   * 真机 11-03 实测 v1 带 mqtt_token 被拒 invalid_argument——烧录固件的 config.set
-   * 可能只开放 v0 外壳（静态 IP 同款教训：v1 拒 network 域、v0 外壳通过）。
-   * 策略：v1 失败且错误码为 invalid_argument/unknown_command 时，v0 外壳重试一次。
-   */
-  async _writeMqttConfig(patch) {
-    try {
-      return { resp: await protocol.configSet(patch), viaV0: false };
-    } catch (err) {
-      const code = (err && err.code) || '';
-      if (code !== 'invalid_argument' && code !== 'unknown_command') throw err;
-      this.log('sys', 'v1 config.set 被拒[' + code + ']，改走 v0 外壳重试一次');
-      try {
-        const resp = await protocol.sendRaw(JSON.stringify({ method: 'config.set', params: patch }));
-        this.log('sys', 'v0 外壳写入已受理');
-        return { resp: resp, viaV0: true };
-      } catch (err2) {
-        if ((err2 && err2.code) === 'unsupported_version') {
-          /* v1-only 固件：v0 入口整体不存在 → 按原始 v1 错误上报，不误导为版本问题 */
-          throw err;
-        }
-        throw err2;
-      }
-    }
-  },
-
-  /**
    * 保存 config.set(mqtt 域)：生效方式=子系统重连（applied=true，不整机重启）。
    * 固件 empty_keeps：host/backend/token 留空 = 保留原值，所以只发非空字段；
    * token_clear=true 时单独发（清空已存 token）。
@@ -228,15 +201,12 @@ Page({
     this.setData({ mqttSaving: true, mqttResult: '' });
     this.log('sys', 'config.set(mqtt)：' + Object.keys(patch).join('、') + (patch.mqtt_token ? '（token 已脱敏）' : ''));
     try {
-      const w = await this._writeMqttConfig(patch);
-      const resp = w.resp;
+      const resp = await protocol.configSet(patch);
       const changed = resp && resp.changed ? resp.changed.join('、') : '';
-      const line = w.viaV0
-        ? '已按 v0 外壳写入（v1 被固件拒绝后自动降级）；连接结果以「查询」运行态为准'
-        : 'saved=' + (resp && resp.saved ? 'true' : 'false') +
-          ' · applied=' + (resp && resp.applied ? 'true' : 'false') +
-          ' · restart_required=' + (resp && resp.restart_required ? 'true' : 'false') +
-          ' · changed=[' + (changed || '无') + ']';
+      const line = 'saved=' + (resp && resp.saved ? 'true' : 'false') +
+        ' · applied=' + (resp && resp.applied ? 'true' : 'false') +
+        ' · restart_required=' + (resp && resp.restart_required ? 'true' : 'false') +
+        ' · changed=[' + (changed || '无') + ']';
       this.setData({ mqttSaving: false, mqttResult: line });
       this.log('sys', 'config.set(mqtt) 完成：' + line);
       /* MQTT 子系统在设备侧重连需要一点时间：2.5s 后自动复查一次运行态 */

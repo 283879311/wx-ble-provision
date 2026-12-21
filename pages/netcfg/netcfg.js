@@ -5,6 +5,7 @@ const { provisionWifi, cancelOperation, timelineReset, setStep, tl, timelineText
 const pwstore = require('../../utils/pwstore');
 const netdiag = require('../../utils/netdiag');
 const busy = require('../../utils/busy');
+const { ensureLink } = require('../../utils/link');
 
 /* DEF-SCAN-001 客户端缓解：单次 network.scan 占用射频 ~5.8s，逼近 BLE 6s 监督超时；
  * 连续背靠背扫描（≥6 次）会把链路饿死（LL response timeout 0x222，新旧固件同病）。
@@ -311,9 +312,7 @@ Page({
    * 生效语义：net 域全部是 CFG_EFFECT_REBOOT → 成功响应必带 restart_required=true、
    * 设备 1.5s 后复位。此时绝不能内联回读（回读会落在重启窗口里，实测响应发到一半
    * 被复位截断）：必须走「等断开 → 等重新广播 → relink → 回读校验」流程。
-   * 旧固件 v0 外壳无 restart_required 字段：维持内联回读（双轨兼容，回读失败按原样提示）。
-   * v1 优先（args.patch）；旧固件 v1 拒 network 域 → 自动降级 v0 外壳重试一次；
-   * v1-only 固件上 v0 入口不存在（unsupported_version）→ 按 v1 的原始错误上报。
+   * 仅走 v1 config.set（args.patch）；当前固件已删除 v0 入口，不再做 v0 降级。
    * 写入时若链路已失效（设备重启后旧 GATT 句柄的典型表现是 characteristic_missing，
    * 不是设备缺特征）：先自动 relink 一次再重试写入。
    * 运行态生效确认：network.status 的 sta_ip 与配置一致（重新关联需时间，最多等 25s）。
@@ -448,14 +447,15 @@ Page({
 
   /* 自动重连一次：断开残留链路 → 扫描 → 连接 → 发现 → 订阅 → 重登。
    * 凭据用会话内存凭据（protocol.credentials，与 unauthorized 自动重登同源）。 */
-  async _relinkOnce(reason) {
+  async _relinkOnce(reason, target) {
     this.log('sys', reason + '，尝试自动重连…');
     try {
       if (ble.connected) await ble.disconnect();
     } catch (e) { /* 已断则忽略 */ }
     const cred = protocol.credentials || {};
+    const t = target || ble.lastTarget() || { deviceId: ble.deviceId, name: ble.deviceName };
     const r = await ensureLink(ble, protocol, {
-      target: { deviceId: ble.deviceId, name: ble.deviceName },
+      target: { deviceId: t.deviceId || ble.deviceId, name: t.name || ble.deviceName },
       username: cred.username,
       password: cred.password,
     });
@@ -471,18 +471,19 @@ Page({
   async _staticWrite(params, enable) {
     this.setData({ 'staticCfg.saving': true, 'staticCfg.verify': '' });
     this.log('sys', 'config.set：' + Object.keys(params).join('、'));
-    let viaV0 = false;
+    const target = { deviceId: ble.deviceId, name: ble.deviceName };
     let resp = null;
-
-    for (let attempt = 1; attempt <= 2; attempt++) {
+    let attempt = 0;
+    while (attempt < 2) {
+      attempt += 1;
       try {
-        resp = await protocol.configSet(params); // v1：args.patch（v1-only 固件已放开 network 域）
-        this.log('sys', 'config.set(v1) 已受理' + (resp && resp.restart_required ? '（restart_required=true，设备将重启生效）' : ''));
+        resp = await protocol.configSet(params); // v1：args.patch；固件已删除 v0 入口
+        this.log('sys', 'config.set 已受理' + (resp && resp.restart_required ? '（restart_required=true，设备将重启生效）' : ''));
         break;
-      } catch (err1) {
-        const d1 = describe(err1);
-        if (attempt === 1 && this._linkErrCodes.indexOf(d1.code) >= 0) {
-          const rl = await this._relinkOnce('写入时链路已失效（' + d1.code + '，设备重启后旧句柄即此形态）');
+      } catch (err) {
+        const d = describe(err);
+        if (attempt === 1 && this._linkErrCodes.indexOf(d.code) >= 0) {
+          const rl = await this._relinkOnce('写入时链路已失效（' + d.code + '）', target);
           if (!rl) {
             this.setData({ 'staticCfg.saving': false });
             this._staticErr('写入失败：链路已失效且自动重连未成功，请手动重连设备后重试');
@@ -490,31 +491,21 @@ Page({
           }
           continue;
         }
-        const v1Text = '[' + d1.code + '] ' + d1.text + (d1.hint ? ' · ' + d1.hint : '');
-        try {
-          resp = await protocol.sendRaw(JSON.stringify({ method: 'config.set', params: params }));
-          viaV0 = true;
-          this.log('sys', 'config.set(v0 外壳，旧固件) 已受理，回读确认…');
-          break;
-        } catch (err2) {
-          const d2 = describe(err2);
-          this.setData({ 'staticCfg.saving': false });
-          this._staticErr(
-            d2.code === 'unsupported_version'
-              ? '写入失败 ' + v1Text + '（v1/v0 双轨均被拒）'
-              : '写入失败 [' + d2.code + '] ' + d2.text + (d2.hint ? ' · ' + d2.hint : '')
-          );
-          return;
-        }
+        this.setData({ 'staticCfg.saving': false });
+        this._staticErr('写入失败 [' + d.code + '] ' + d.text + (d.hint ? ' · ' + d.hint : ''));
+        return;
       }
     }
+    if (!resp) {
+      this.setData({ 'staticCfg.saving': false });
+      this._staticErr('写入失败：未收到设备响应');
+      return;
+    }
 
-    /* restart_required=true（net 域全是 CFG_EFFECT_REBOOT）：绝不能在这个窗口内联回读
-     * ——设备 1.5s 后复位，21:43 实测内联回读的响应发到一半就被复位截断。
-     * 走「等断开 → 等重新广播 → relink → 回读校验」流程。
-     * v0 外壳（旧固件）响应无此字段：维持内联回读的双轨兼容路径。 */
-    if (resp && resp.restart_required === true) {
-      await this._staticWaitRebootAndVerify(params, enable, viaV0);
+    /* restart_required=true（net 域全是 CFG_EFFECT_REBOOT）：不能在这个窗口内联回读，
+     * 走「等断开 → 等重新广播 → relink → 回读校验」流程。 */
+    if (resp.restart_required === true) {
+      await this._staticWaitRebootAndVerify(params, enable, target);
       return;
     }
 
@@ -548,14 +539,14 @@ Page({
     this._staticDirty = false;
     this._lastNetCfg = Object.assign({}, this._lastNetCfg || {}, readback);
     this._applyStaticCfg(readback);
-    this.log('sys', '回读一致：配置已持久化' + (viaV0 ? '（v0 外壳）' : '（v1）'));
+    this.log('sys', '回读一致：配置已持久化');
     // ② 运行态生效确认：启用时等 sta_ip 与配置一致（重新关联/DHCP→静态切换需时间）
     await this._staticWaitRuntime(params, enable, 15000, '配置已持久化，但 15s 内运行态未达到 ');
     this.refreshStatus();
   },
 
   /* restart_required 流程：等断开 → 等重新广播 → relink → 回读校验 → 运行态确认 */
-  async _staticWaitRebootAndVerify(params, enable, viaV0) {
+  async _staticWaitRebootAndVerify(params, enable, target) {
     this.log('sys', '设备计划重启使配置生效，等待重启完成（约 5–10s）…');
     this.setData({ 'staticCfg.verify': '…设备重启中，等待自动恢复' });
     // 等断开：设备收到响应 1.5s 后复位；本机断链事件最迟 ~6s 到（链路监督超时兜底）
@@ -565,7 +556,7 @@ Page({
       down = !ble.connected;
     }
     // 等重新广播 + 重连 + 重登（ensureLink 自带 12s 扫描窗 + 退避复扫）
-    const rl = await this._relinkOnce('设备已重启');
+    const rl = await this._relinkOnce('设备已重启', target);
     if (!rl) {
       this.setData({ 'staticCfg.saving': false });
       this._staticErr(
@@ -603,7 +594,7 @@ Page({
     this._staticDirty = false;
     this._lastNetCfg = Object.assign({}, this._lastNetCfg || {}, readback);
     this._applyStaticCfg(readback);
-    this.log('sys', '重启后回读一致：配置已持久化' + (viaV0 ? '（v0 外壳）' : '（v1）'));
+    this.log('sys', '重启后回读一致：配置已持久化');
     if (!enable) {
       this.setData({ 'staticCfg.saving': false, 'staticCfg.verify': '✔ 已切回 DHCP（设备已重启，配置已持久化，IP 由路由器重新分配）' });
       this.refreshStatus();

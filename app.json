@@ -6,6 +6,7 @@
     "pages/mqttcfg/mqttcfg",
     "pages/blecfg/blecfg",
     "pages/uartcfg/uartcfg",
+    "pages/routes/routes",
     "pages/accept/accept",
     "pages/t3/t3",
     "pages/t4/t4",

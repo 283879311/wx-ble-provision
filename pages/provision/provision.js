@@ -6,6 +6,7 @@ const { ble, protocol } = require('../../utils/session');
  * - MQTT 配置 pages/mqttcfg：MQTT 服务器查询与配置
  * - BLE 配置 pages/blecfg：BLE 状态查询与判读（固件只读）
  * - UART 配置 pages/uartcfg：串口参数读写 + 收发窗口（BLE DATA 通道）
+ * - 数据路由 pages/routes：三通道六方向开关与位图回读
  */
 Page({
   data: {
@@ -46,6 +47,10 @@ Page({
 
   goUartcfg() {
     this._go('/pages/uartcfg/uartcfg');
+  },
+
+  goRoutes() {
+    this._go('/pages/routes/routes');
   },
 
   _go(url) {

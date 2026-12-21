@@ -14,14 +14,8 @@ const PRESETS = [
   { label: 'profile.list', text: '{"cmd":"network.profile.list","args":{}}' },
   { label: 'loopback on', text: '{"cmd":"data.loopback","args":{"enabled":true}}' },
   { label: 'loopback off', text: '{"cmd":"data.loopback","args":{"enabled":false}}' },
-  // v1-only 固件：network/静态 IP 走 v1 args.patch（v1-only_迁移进度 2026-11-04）；
-  // 旧固件如需 v0 外壳对照，请手动发 {"method":"config.set","params":{...}}
-  {
-    label: 'config.set 静态IP',
-    text:
-      '{"version":"1.0","cmd":"config.set","args":{"patch":{"net_mode":"sta","sta_use_static":true,' +
-      '"sta_static_ip":"192.168.1.50","sta_static_gateway":"192.168.1.1","sta_static_netmask":"255.255.255.0"}}}',
-  },
+  { label: 'config.get(datapipe)', text: '{"cmd":"config.get","args":{"domains":["datapipe"]}}' },
+  { label: 'uart.runtime', text: '{"cmd":"uart.runtime","args":{}}' },
 ];
 
 Page({

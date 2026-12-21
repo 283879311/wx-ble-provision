@@ -2517,7 +2517,7 @@ async function checkBadCred(ctx) {
   }
   if (!err) return fail('错误口令登录被接受：鉴权未生效（执行表 #6）');
   if (err.code !== 'unauthorized' && err.code !== 'invalid_credentials') {
-    return fail('错误口令登录返回 ' + err.code + '，应为 unauthorized（v1）/ invalid_credentials（v0）');
+    return fail('错误口令登录返回 ' + err.code + '，应为 unauthorized');
   }
 
   // 既有会话不受影响：登录失败不应作废其它会话

@@ -238,7 +238,7 @@ module.exports = {
         "scope": "shell",
         "class": "state",
         "action": "none",
-        "note": "静态 IP 锁定等策略门（见 static_ip_pinned）"
+        "note": "静态 IP 锁定等策略门（见 static_ip_pinned）。DP-03 中 MQTT 独占 UART1 时 BLE uart.send 返回此码，未写串口。读取 datapipe 并确认路由，不自动重试。"
       },
       {
         "code": "wrong_password",
@@ -282,7 +282,7 @@ module.exports = {
       },
       {
         "code": "storage_failed",
-        "scope": "op",
+        "scope": "both",
         "class": "op_terminal",
         "action": "check_device"
       },
@@ -601,6 +601,17 @@ module.exports = {
           "message": "string"
         }
       },
+      "thingsboard_rpc": {
+        "request_topic": "v1/devices/me/rpc/request/<requestId>",
+        "response_topic": "v1/devices/me/rpc/response/<requestId>",
+        "request": {
+          "method": "string，区分大小写，必须等于 params.cmd",
+          "params": "object，完整 envelope.request，含 id、version、cmd、args"
+        },
+        "selection": "仅 ThingsBoard RPC。顶层存在 version 时只校验原生 v1，不回退。否则仅展开一层对象 params，不解析字符串或裸旧参数。自定义 MQTT 和 BLE 不接受此包装。",
+        "response": "按原生 envelope.success 或 envelope.error 直接回复。主题 requestId 是非空的单级后缀。业务 id 取 params.id，沿用原类型和值。外层 id 及主题后缀均不能补充业务 id。",
+        "validation": "未识别到字符串 version 时沿用旧 unsupported_version 拒绝格式。识别后检查完整原文和业务 id，非法时返回 invalid_argument，不带 id 且不占限频。随后共用 MQTT 200 ms 窗口，检查版本与 cmd/args。method 缺失、类型不符或不匹配返回 invalid_argument。命令来源、权限与执行语义沿用 MQTT v1。"
+      },
       "payload_rule": "v1 请求：cJSON 解析成功后，原始 JSON 文本中任意字符串（含对象键与值）出现有效 \\u0000 转义时，返回 invalid_argument，响应省略 id"
     },
     "commands": {
@@ -632,9 +643,8 @@ module.exports = {
           "device_id": "string",
           "uptime_ms": "number（客户端时间线与串口对时的唯一锚）",
           "reset_reason": "string（poweron|sw|…）",
-          "partition": "object { label:string, address:number, size:number（分区容量）, used:number（运行镜像长度，字节）, free:number（分区余量）, flash_total:number（整片 flash 容量）, ota_state?:string }",
+          "partition": "object",
           "heap": "object",
-          "stack": "object { min_free:number（表内任务历史最低剩余的最小值，字节）, min_task:string（对应任务名）, low?:string（<2KB 任务列表，空则省略） }",
           "mqtt": {
             "connected": "bool",
             "connecting": "bool",
@@ -678,7 +688,7 @@ module.exports = {
           }
         },
         "client_timeout_ms": 10000,
-        "notes": "僵尸链路判据：ble.connected=true 且 ble.rx_age_ms>90000（adv_retry_count 恒 0 不代表看门狗正常——设备认为自己还连着，从未进广播重试）。stack.min_free 为任务栈历史最低剩余（自任务创建起单调不增，重启清零），与 heap.min_free（堆）是两回事，勿混。wire 实录 2026-11-10（1.3-9e1d6c5）逐字段核对。"
+        "notes": "僵尸链路判据：ble.connected=true 且 ble.rx_age_ms>90000（adv_retry_count 恒 0 不代表看门狗正常——设备认为自己还连着，从未进广播重试）。wire 实录 2026-11-10（1.3-9e1d6c5）逐字段核对。"
       },
       "auth.login": {
         "args": {
@@ -702,6 +712,7 @@ module.exports = {
           "sta_connected": "bool",
           "sta_has_ip": "bool",
           "sta_ip": "string",
+          "ip_conflict": "string(unknown|clear|conflict)",
           "last_disconnect": "string",
           "connected_ssid": "string",
           "connected_profile": "number",
@@ -713,7 +724,7 @@ module.exports = {
           "channel": "number",
           "bssid": "string",
           "rssi_valid": "bool",
-          "net_mode": "string",
+          "mode": "string",
           "mqtt_connected": "bool",
           "sta_ssid": "string",
           "bluetooth": {
@@ -724,7 +735,7 @@ module.exports = {
           }
         },
         "client_timeout_ms": 10000,
-        "notes": "sta_has_ip≠已联网；判联网看 internet_verified。僵尸链路判据：conn=1 且 rx_age_ms>90000（adv_retry_count 恒 0 不代表看门狗正常）"
+        "notes": "sta_has_ip≠已联网；判联网看 internet_verified。僵尸链路判据：conn=1 且 rx_age_ms>90000（adv_retry_count 恒 0 不代表看门狗正常）。ip_conflict 三态：unknown=未检查/检查失败/无法判定（含 DHCP 模式）；clear/conflict 仅在静态 IP 探测完成后出现。"
       },
       "network.scan": {
         "args": {
@@ -812,17 +823,74 @@ module.exports = {
         "notes": "cancel 返回≠清理收敛：restore 窗口 2-6s 内新 tryconnect 可能得 wifi_config_offline（瞬态，重试）"
       },
       "config.get": {
-        "args": {},
-        "data": "配置对象（~1.1KB）",
+        "args": {
+          "domains": "optional array of network, mqtt, bluetooth, uart, gpio, web, datapipe"
+        },
+        "sources": [
+          "BLE",
+          "MQTT"
+        ],
+        "data": "配置对象，省略 domains 时维持原有域集合。uart 返回保存值，datapipe 仅在显式请求时返回。",
+        "uart": {
+          "uart_baudrate": "uint 1..4000000",
+          "uart_data_bits": "uint 5..8",
+          "uart_stop_bits": "1|2",
+          "uart_parity_mode": "none|even|odd",
+          "uart_rx_gpio": "integer, read only",
+          "uart_tx_gpio": "integer, read only"
+        },
+        "datapipe": {
+          "saved": {
+            "data_route_uart1": "uint 0..7",
+            "data_route_ble": "uint 0..7",
+            "data_route_mqtt": "uint 0..7"
+          },
+          "effective": {
+            "data_route_uart1": "uint 0..7",
+            "data_route_ble": "uint 0..7",
+            "data_route_mqtt": "uint 0..7"
+          },
+          "loopback": "bool",
+          "mqtt_exclusive": "bool, saved MQTT→UART1 enabled and BLE→UART1 disabled"
+        },
         "client_timeout_ms": 30000
       },
       "config.set": {
-        "args": "配置对象（域级）",
+        "args": {
+          "patch": "required configuration object"
+        },
+        "sources": [
+          "BLE",
+          "MQTT"
+        ],
+        "uart_patch": {
+          "uart_baudrate": "optional uint 1..4000000",
+          "uart_data_bits": "optional uint 5..8",
+          "uart_stop_bits": "optional 1|2",
+          "uart_parity_mode": "optional none|even|odd or 0|2|3 respectively"
+        },
+        "uart_semantics": "DP-04。整数也可用纯十进制数字串。保留未提交字段。仅改 UART 且保存值未变时 effect=none，不写盘、不安排重启。值改变并保存后 effect=reboot、saved=true、applied=false、restart_required=true，尝试回包后延迟整机重启。重连后核对 uart.runtime.active。MQTT 禁止混写网络、MQTT、蓝牙和管理员域。",
+        "uart_errors": [
+          "invalid_argument",
+          "forbidden",
+          "busy",
+          "storage_failed"
+        ],
+        "route_patch": {
+          "data_route_uart1": "optional uint 0..7",
+          "data_route_ble": "optional uint 0..7",
+          "data_route_mqtt": "optional uint 0..7"
+        },
+        "route_semantics": "BLE CMD 或 MQTT RPC。按来源设置目的位，UART1=1、BLE=2、MQTT=4。保留未提交字段。保存后即时生效，回环期间延至退出。受影响来源的旧排队数据丢弃，不转投新目标。",
         "data": {
           "effect": "none|reboot",
-          "changed": "array"
+          "changed": "array",
+          "saved": "bool",
+          "applied": "bool",
+          "restart_required": "bool"
         },
-        "client_timeout_ms": 30000
+        "client_timeout_ms": 30000,
+        "notes": "静态 IP 有效性（M2-01，2026-12-13）：sta_use_static=true 时必须提供 sta_static_ip/sta_static_gateway/sta_static_netmask；netmask 必须连续且前缀 /1–/30（/31、/32 不支持）；ip 与 gateway 必须同子网、互不相同、均为单播（排除 0.0.0.0/8、127.0.0.0/8、224.0.0.0/4、240.0.0.0/4）且非网络/广播地址；非法组合返回 invalid_config，不写配置、不触发应用。DNS 应用（M2-02，2026-12-13 修正）：静态模式下 sta_static_dns1/sta_static_dns2 为空表示该槽位不写入（保持运行态现状）；非空按配置写入，写入失败使配置应用失败（阶段 static_set_dns）。IDF 的 esp_netif_set_dns_info() 拒绝 0.0.0.0/ANY，无法在 DHCP 启动前清除静态 DNS；static→DHCP 的残留 DNS 为已知限制，由 DHCP option 6 覆盖可用值。config.set 的空串仍按字段 empty_keeps 语义保持原值。"
       },
       "network.profile.list": {
         "args": {},
@@ -875,11 +943,57 @@ module.exports = {
         ],
         "notes": "relay_on/led_on 至少给一个，否则 params_required"
       },
+      "uart.runtime": {
+        "sources": [
+          "BLE",
+          "MQTT"
+        ],
+        "args": {},
+        "data": {
+          "baudrate": "saved uint",
+          "data_bits": "saved uint",
+          "stop_bits": "saved uint",
+          "parity": "saved 0|2|3",
+          "frame": "saved frame, e.g. 8N1",
+          "rx_pin": "integer",
+          "tx_pin": "integer",
+          "runtime_available": "bool",
+          "active": "null or driver snapshot {baudrate,data_bits,stop_bits,parity,frame}",
+          "driver_installed": "bool if runtime_available",
+          "last_apply_error": "string if runtime_available"
+        },
+        "notes": "保留原有收发统计和顶层保存值。驱动未安装、状态不可用或参数读取失败时 active 为 null。驱动波特率可能因时钟分频略有偏差。"
+      },
+      "uart.send": {
+        "sources": [
+          "BLE"
+        ],
+        "args": {
+          "data": "string, required",
+          "encoding": "text|hex, default text"
+        },
+        "data": {
+          "sent": "bytes"
+        },
+        "possible_errors": [
+          "guard_rejected",
+          "invalid_argument",
+          "internal_error"
+        ],
+        "notes": "DP-03：按保存位图判定 MQTT 独占，回环期间也拒绝 BLE 直写。双来源或两路均关闭时沿用原直写行为。"
+      },
       "data.loopback": {
+        "sources": [
+          "BLE"
+        ],
         "args": {
           "enabled": "bool, required"
         },
-        "client_timeout_ms": 10000
+        "data": {
+          "loopback": "bool"
+        },
+        "client_timeout_ms": 10000,
+        "notes": "临时将三路各自回送，不落盘。主动关闭或 BLE 断连时恢复最新保存位图。"
       }
     }
   }

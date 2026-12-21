@@ -94,7 +94,7 @@
       </view>
     </view>
 
-    <!-- 静态 IP：v0 外壳写入（v1 config.set 拒绝 network 域）；BLE 不受 IP 影响，配错可随时改回 -->
+    <!-- 静态 IP：v1 config.set 写入（network 域由 BLE 允许）；BLE 不受 IP 影响，配错可随时改回 -->
     <view class="card">
       <view class="row between">
         <view>
@@ -112,7 +112,7 @@
         <input class="input" placeholder-class="input-placeholder" placeholder="子网掩码（如 255.255.255.0）" value="{{staticCfg.netmask}}" bindinput="onStaticInput" data-field="netmask" disabled="{{staticCfg.saving}}"/>
         <input class="input" placeholder-class="input-placeholder" placeholder="网关（如 192.168.1.1）" value="{{staticCfg.gateway}}" bindinput="onStaticInput" data-field="gateway" disabled="{{staticCfg.saving}}"/>
         <input class="input" placeholder-class="input-placeholder" placeholder="DNS（可选，留空不下发）" value="{{staticCfg.dns}}" bindinput="onStaticInput" data-field="dns" disabled="{{staticCfg.saving}}"/>
-        <view class="hint">写入走 v0 外壳（v1 config.set 不开放 network 域）。DNS 键名以固件为准，若返回 invalid_argument 请清空重试。</view>
+        <view class="hint">写入走 v1 config.set（args.patch）；静态配置保存后设备重启生效。DNS 留空表示保持设备当前 DNS 槽位，非法组合会返回 invalid_config 且不写配置。</view>
       </block>
 
       <view class="row" style="margin-top: 12rpx;">

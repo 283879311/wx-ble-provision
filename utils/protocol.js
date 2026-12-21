@@ -39,6 +39,8 @@ const TIMEOUTS = {
   'network.profile.list': 15000,
   'network.profile.delete': 15000,
   'data.loopback': 10000,
+  'uart.runtime': 10000,
+  'uart.send': 10000,
 };
 
 const MAX_LINE_BYTES = 512;
@@ -513,7 +515,7 @@ class Protocol {
     } catch (err) {
       // 记下请求 id：验收报告要把「请求 id / 响应 id」一起写出来
       if (err && typeof err === 'object' && !err.requestId) err.requestId = id;
-      // 未授权（v1 unauthorized / v0 auth_required）：重新登录后按同样参数重试一次（新 id）。
+      // 未授权（v1 unauthorized，兼容遗留 auth_required）：重新登录后按同样参数重试一次（新 id）。
       // 只重试命令，绝不当成链路错误去断开 BLE——链路生命周期归 ble 层管。
       // H8：显式传 options.token 的探测请求（旧 token/错误 token/大小写探测）
       // 一律不自动重试——否则负向断言会被「换成新会话 token 重发」掩盖，
@@ -584,31 +586,27 @@ class Protocol {
       throw new ProtocolError('invalid_argument', '命令必须是 JSON 对象');
     }
 
-    const isV0 = !obj.cmd && !!obj.method;
-    /* 固件契约（ble_cmd.c 11-03 核实）：v0 帧只认数字 id（cJSON_IsNumber），
-       字符串 id 会被固件丢弃、回包 id=-1，小程序永远匹配不上 → 30s 假超时
-       （命令其实在设备上执行了）。自动编号用数字；v1 帧数字 id 同样合法。 */
+    if (typeof obj.cmd !== 'string' || !obj.cmd) {
+      throw new ProtocolError('invalid_argument', '仅支持 v1 命令帧（需要 cmd/args，当前固件已删除 v0 入口）');
+    }
+    if (obj.args !== undefined && (typeof obj.args !== 'object' || obj.args === null || Array.isArray(obj.args))) {
+      throw new ProtocolError('invalid_argument', 'v1 命令的 args 必须是 JSON 对象');
+    }
     if (!obj.id) obj.id = ++this.seq;
     const id = String(obj.id);
-
-    if (isV0) {
-      if (!obj.params || typeof obj.params !== 'object') obj.params = {};
-      if (this.token && !obj.token) obj.token = this.token;
-    } else {
-      obj.version = obj.version || '1.0';
-      if (!obj.args || typeof obj.args !== 'object') obj.args = {};
-      if (this.token && obj.cmd !== 'auth.login' && obj.cmd !== 'device.info' && !obj.token) {
-        obj.token = this.token;
-      }
+    obj.version = obj.version || '1.0';
+    if (!obj.args) obj.args = {};
+    if (this.token && obj.cmd !== 'auth.login' && obj.cmd !== 'device.info' && !obj.token) {
+      obj.token = this.token;
     }
 
-    this.lastTxHasToken = !!obj.token; // 与 _callDetailed 同口径（调试控制台发的命令也计数）
+    this.lastTxHasToken = !!obj.token;
     return this._transact({
       id: id,
       line: JSON.stringify(obj) + '\n',
       logLine: JSON.stringify(redactBody(obj)) + '\n',
-      cmd: obj.cmd || obj.method,
-      label: (obj.cmd || obj.method) + (isV0 ? '(v0)' : ''),
+      cmd: obj.cmd,
+      label: obj.cmd,
       timeout: 30000,
       hasToken: !!obj.token,
     });
@@ -634,7 +632,6 @@ class Protocol {
 
     if (obj.ok === true) {
       this._log('rx', redactText(JSON.stringify(obj)), { id: id, matched: known });
-      /* v1 包装用 data；v0 包装（ble_cmd.c）用 result——都透传，避免 v0 结果被丢成 {} */
       const payload =
         obj.data !== undefined ? obj.data : obj.result !== undefined ? obj.result : {};
       this._settle(id, true, payload);
@@ -643,7 +640,6 @@ class Protocol {
     }
 
     if (obj.ok === false || obj.error) {
-      /* v0 错误的 error 是裸字符串（如 "guard_rejected"）；v1 是 {code,message} */
       const raw = obj.error || {};
       const error = typeof raw === 'string' ? { code: raw, message: '' } : raw;
       const failure = new ProtocolError(error.code || 'internal_error', error.message || '');
@@ -654,14 +650,13 @@ class Protocol {
       return;
     }
 
-    // v0 兼容响应：{id, result} 或不带 ok 的纯数据
     this._log('rx', redactText(JSON.stringify(obj)), { id: id, matched: known });
     this._settle(id, true, obj.result !== undefined ? obj.result : obj);
     this._checkSessionInvalidated(id, obj);
   }
 
   /**
-   * G1（执行表 #2/#16 前置）：固件在 auth.admin.set（v0 名 web.auth.set）成功后返回
+   * G1（执行表 #2/#16 前置）：固件在 auth.admin.set 成功后返回
    * {saved:true, sessions_invalidated:true} 并作废全部既有 token（含其它客户端会话）。
    * 客户端收到后必须：
    *   1. 立即丢弃本地 token（本会话已被作废，继续用只会收到 unauthorized）；
@@ -782,9 +777,8 @@ class Protocol {
   }
 
   /**
-   * v1 config.set（mqtt / bluetooth / uart 等 v1 允许的域；network 域走 configSetNetwork 的 v0 外壳）。
-   * 固件契约（ble_cmd.c 11-03 核实）：补丁必须包在 args.patch 里，平铺在 args 下会被
-   * 以 invalid_argument 拒绝；net 域字段在固件侧同样被 v1 显式拒绝（走 v0 外壳）。
+   * v1 config.set（mqtt / uart / datapipe / network 等 BLE 允许域）。
+   * 补丁必须包在 args.patch 里；当前固件已删除 v0 外壳，不再做 v0 降级。
    * 返回统一事务字段：saved / applied / restart_required / changed / effect。
    * 口令类字段（mqtt_token 等）由日志层 redactBody 自动脱敏。
    */
@@ -850,23 +844,16 @@ class Protocol {
     return this._call('data.loopback', { enabled: !!enabled });
   }
 
-  /**
-   * v0 config.set（产线 / 静态 IP 场景）。
-   * v1 config.set 不接受 network 域，改 network 字段只能用 v0 外壳。
-   */
-  async configSetNetwork(patch) {
-    const params = Object.assign({ net_mode: 'sta' }, patch || {});
-    const id = ++this.seq; // v0 习惯用数字 id
-    const body = { id: id, method: 'config.set', params: params };
-    if (this.token) body.token = this.token;
-    return this._transact({
-      id: String(id),
-      line: JSON.stringify(body) + '\n',
-      logLine: JSON.stringify(redactBody(body)) + '\n',
-      cmd: 'config.set',
-      label: 'config.set(v0)',
-      timeout: TIMEOUTS['config.set'],
-    });
+  /** UART 运行态：保存参数、驱动实际快照、rx/tx 序号与最近发送信息 */
+  uartRuntime() {
+    return this._call('uart.runtime', {}, { timeout: TIMEOUTS['uart.runtime'] });
+  }
+
+  /** BLE 直写 UART1（data=text/hex 字符串；受 MQTT 独占路由保护） */
+  uartSend(data, encoding) {
+    const args = { data: String(data === undefined || data === null ? '' : data) };
+    if (encoding) args.encoding = String(encoding);
+    return this._call('uart.send', args, { timeout: TIMEOUTS['uart.send'] });
   }
 }
 

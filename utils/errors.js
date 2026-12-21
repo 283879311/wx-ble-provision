@@ -6,6 +6,16 @@
 const TEXT = {
   /* v1 错误外壳 */
   unauthorized: '登录已失效，请重新登录',
+  guard_rejected: '设备策略拒绝了本次操作',
+  uart_mqtt_exclusive: 'MQTT 独占 UART1 时禁止 BLE 直写串口',
+  uart_send_failed: '串口发送失败',
+  params_required: '缺少必填参数',
+  invalid_param: '参数值不合法',
+  domain_not_supported: '设备不支持该配置域',
+  unknown_method: '设备不支持该方法',
+  password_too_short: '新口令长度不足',
+  conflict: '操作冲突，请稍后重试',
+  gpio_apply_failed: 'GPIO 操作失败',
   auth_required: '请求未带 token，请先登录',
   invalid_credentials: '管理员账号或口令错误',
   rate_limited: '设备限流，请稍后重试',
@@ -70,7 +80,12 @@ const TEXT = {
 
 const HINT = {
   unauthorized: 'token 过期、被改密作废或不被接受；客户端会自动重登一次，仍失败请手动登录',
-  auth_required: 'v0 外壳专用码（请求根本没带 token）；v1 外壳统一映射为 unauthorized——两者都不是口令错误',
+  guard_rejected: '检查当前路由/权限或静态 IP 锁定等策略约束；策略拒绝不会执行写入',
+  uart_mqtt_exclusive: '当前 MQTT 独占 UART1：先读取数据路由并关闭 MQTT→UART1 或恢复 BLE→UART1 再发送',
+  params_required: '检查命令必填参数是否完整',
+  domain_not_supported: '当前固件不支持该配置域，请升级固件或改用支持的命令',
+  unknown_method: '命令名不受当前固件支持，核对固件 v1 Contract',
+  auth_required: '旧版兼容码（请求未带 token）；当前 v1 统一返回 unauthorized，两者都不是口令错误',
   invalid_credentials: '口令错误，请重新输入；不要与内部错误混淆（执行表 #2/#17）',
   no_slot: '不是密码错误；新固件槽满会自动覆盖最老终态记录（终态统一保留 600s），若仍出现多为旧固件，等最老记录回收或重启设备',
   busy: '先查询/取消当前任务，不要新开',
