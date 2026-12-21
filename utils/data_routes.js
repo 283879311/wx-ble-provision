@@ -5,7 +5,7 @@
  *   data_route_uart1 / data_route_ble / data_route_mqtt 为 3 位目的位图
  *   目的位：UART1=1、BLE=2、MQTT=4
  * 六方向开关只编辑每个来源的两个“非自身”目的位；其它位（含未展示位）
- * 在保存时按原 saved 位图保留，未编辑的来源字段不下发。
+ * 在保存前重新读取 saved 并保留未编辑的位，未编辑的来源字段不下发。
  */
 const SOURCES = [
   { key: 'uart1', label: 'UART1', field: 'data_route_uart1', dests: ['ble', 'mqtt'] },
@@ -25,7 +25,7 @@ function normalizeMasks(src) {
   const out = {};
   SOURCES.forEach(function (s) {
     const raw = src && src[s.key] !== undefined ? src[s.key] : (src && src[s.field]);
-    const n = Number(raw);
+    const n = raw;
     if (!Number.isInteger(n) || n < 0 || n > 7) {
       throw new Error('invalid route mask for ' + s.field + ': ' + raw);
     }
@@ -76,24 +76,39 @@ function toggle(rows, sourceKey, destKey, on) {
   return out;
 }
 
-/** 计算本次保存 patch：只包含发生变化的来源字段；变化字段中未被 UI 表达的位按原 saved 值保留。 */
-function buildPatch(baselineMasks, rows) {
+/** 只把与页面初值不同的目的位合并到最新 saved，避免回写其他客户端的旧值。 */
+function buildPatch(baselineMasks, rows, latestMasks = baselineMasks) {
   const base = normalizeMasks(baselineMasks);
+  const latest = normalizeMasks(latestMasks);
   const patch = {};
   const expected = {};
+  const edits = {};
   SOURCES.forEach(function (s) {
-    const row = rows.filter(function (r) { return r.key === s.key; })[0];
-    if (!row) return;
-    let mask = base[s.key];
+    const row = rows.find(function (r) { return r.key === s.key; });
+    let mask = latest[s.key];
+    let changed = 0;
     s.dests.forEach(function (dest) {
+      const on = getRowFlag(row, dest);
+      if (on === maskHas(base[s.key], dest)) return;
       const bit = PORTS[dest];
-      if (getRowFlag(row, dest)) mask |= bit;
-      else mask &= ~bit;
+      changed |= bit;
+      mask = on ? mask | bit : mask & ~bit;
     });
+    edits[s.key] = changed;
     expected[s.key] = mask;
-    if (mask !== base[s.key]) patch[s.field] = mask;
+    if (mask !== latest[s.key]) patch[s.field] = mask;
   });
-  return { patch: patch, expected: expected, changedFields: Object.keys(patch) };
+  return { patch, edits, expected, changedFields: Object.keys(patch) };
+}
+
+function readDatapipe(cfg) {
+  const dp = cfg && cfg.datapipe;
+  if (!dp || !dp.saved || !dp.effective || typeof dp.loopback !== 'boolean' ||
+      typeof dp.mqtt_exclusive !== 'boolean') throw new Error('设备未返回完整的路由状态');
+  const saved = normalizeMasks(dp.saved);
+  const effective = normalizeMasks(dp.effective);
+  return { saved, effective, loopback: dp.loopback, exclusive: dp.mqtt_exclusive,
+    mismatch: SOURCES.some(s => saved[s.key] !== effective[s.key]) };
 }
 
 function formatMasks(masks) {
@@ -116,6 +131,7 @@ module.exports = {
   rowsFromMasks: rowsFromMasks,
   toggle: toggle,
   buildPatch: buildPatch,
+  readDatapipe: readDatapipe,
   formatMasks: formatMasks,
   summarizeLabel: summarizeLabel,
 };

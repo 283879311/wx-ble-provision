@@ -1,7 +1,7 @@
 const { ble, protocol } = require('../../utils/session');
 
 /**
- * 配置中心（hub）：三个配置子页的入口。
+ * 配置中心（hub）：五个配置子页的入口。
  * - 网络配置 pages/netcfg：Wi-Fi 扫描配网、状态判读、网络诊断、profile 清理
  * - MQTT 配置 pages/mqttcfg：MQTT 服务器查询与配置
  * - BLE 配置 pages/blecfg：BLE 状态查询与判读（固件只读）
@@ -18,15 +18,6 @@ Page({
     const ready = !!ble.connected;
     const loggedIn = ready && protocol.loggedIn;
     this.setData({ ready: ready, loggedIn: loggedIn });
-    /* 跨页直达标记（如验收页救援流程）：进入配置中心后直接进网络配置 */
-    const app = typeof getApp === 'function' ? getApp() : null;
-    const target = app && app.globalData && app.globalData.cfgTarget;
-    if (target) {
-      app.globalData.cfgTarget = '';
-      if (ready && loggedIn) {
-        if (target === 'net') this._go('/pages/netcfg/netcfg');
-      }
-    }
   },
 
   goDevice() {

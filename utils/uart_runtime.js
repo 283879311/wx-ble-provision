@@ -12,7 +12,7 @@ function parityIndex(text) {
   for (let i = 0; i < PARITY.length; i++) {
     if (PARITY[i].text === text) return i;
   }
-  return 0;
+  return -1;
 }
 
 function parityValue(text) {
@@ -24,8 +24,34 @@ function parityValue(text) {
 }
 
 function frameText(v) {
-  return (v.baudrate !== undefined ? v.baudrate : '-') + ' ' +
-    (v.frame || ((v.data_bits !== undefined ? v.data_bits : '-') + 'N' + (v.stop_bits !== undefined ? v.stop_bits : '-')));
+  const letter = { 0: 'N', 2: 'E', 3: 'O' }[v.parity] || '?';
+  return v.baudrate + ' ' + (v.frame || (v.data_bits + letter + v.stop_bits));
+}
+
+function readSaved(u) {
+  const parity = u ? parityIndex(u.uart_parity_mode) : -1;
+  if (parity < 0 || !Number.isInteger(u.uart_baudrate) ||
+      u.uart_baudrate < 1 || u.uart_baudrate > 4000000 ||
+      ![5, 6, 7, 8].includes(u.uart_data_bits) || ![1, 2].includes(u.uart_stop_bits)) {
+    throw new Error('设备返回的 UART 参数不完整或无效');
+  }
+  return { baud: u.uart_baudrate, dataBits: u.uart_data_bits, stopBits: u.uart_stop_bits, parity };
+}
+
+function buildUartPatch(base, form) {
+  const patch = {};
+  if (form.baud !== base.baud) patch.uart_baudrate = form.baud;
+  if (form.dataBits !== base.dataBits) patch.uart_data_bits = form.dataBits;
+  if (form.stopBits !== base.stopBits) patch.uart_stop_bits = form.stopBits;
+  if (form.parity !== base.parity) patch.uart_parity_mode = PARITY[form.parity].value;
+  return patch;
+}
+
+function driverMatches(saved, rt) {
+  const a = rt && rt.active;
+  return !!(saved && a && rt.runtime_available === true && rt.driver_installed === true &&
+    a.data_bits === saved.uart_data_bits && a.stop_bits === saved.uart_stop_bits &&
+    a.parity === parityValue(saved.uart_parity_mode) && baudNear(a.baudrate, saved.uart_baudrate));
 }
 
 /** 时钟分频允许的波特率近似差（例如 115200 实读 115201） */
@@ -55,15 +81,11 @@ function buildRuntimeRows(u, rt, rtErr) {
   rows.push({ k: '驱动安装', v: rt.runtime_available ? (rt.driver_installed ? '已安装' : '未安装') : '-' });
   if (rt.active && typeof rt.active === 'object') {
     const a = rt.active;
-    const parityOk = parityValue(saved.uart_parity_mode) === Number(a.parity);
-    const frameOk = Number(saved.uart_data_bits) === Number(a.data_bits) &&
-      Number(saved.uart_stop_bits) === Number(a.stop_bits) && parityOk;
-    const baudOk = baudNear(Number(a.baudrate), Number(saved.uart_baudrate));
+    const matches = driverMatches(saved, rt);
     rows.push({
       k: '驱动实际参数',
-      v: a.baudrate + ' ' + (a.frame || ((a.data_bits || '-') + 'N' + (a.stop_bits || '-'))) +
-        (frameOk && baudOk ? '（与保存一致）' : (frameOk ? '（波特率有分频差）' : '（与保存不一致）')),
-      tone: frameOk ? (baudOk ? '' : 'warn') : 'err',
+      v: frameText(a) + (matches ? '（与保存一致）' : '（与保存不一致或驱动未就绪）'),
+      tone: matches ? '' : 'err',
     });
   } else {
     rows.push({ k: '驱动实际参数', v: 'active=null', tone: rt.runtime_available && rt.driver_installed ? 'warn' : '' });
@@ -82,4 +104,4 @@ function buildRuntimeRows(u, rt, rtErr) {
   return rows;
 }
 
-module.exports = { PARITY, parityIndex, parityValue, frameText, baudNear, buildRuntimeRows };
+module.exports = { readSaved, buildUartPatch, driverMatches, PARITY, parityIndex, parityValue, frameText, baudNear, buildRuntimeRows };

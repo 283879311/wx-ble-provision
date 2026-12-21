@@ -161,7 +161,7 @@ function classify(st, cfgSsid, profiles) {
     hint =
       '固件未暴露 connected_ssid，而设备还保存了其它 profile（' + others.join('、') + '），' +
       '当前 sta_ip 有可能来自回退网络——这条只能记「未取证」，不能算正式网络在线。' +
-      '做 T4 无 IP 救援前先删除这些 profile。';
+      '请核实实际连接的网络。';
   } else if (kind === 'unknown' && online) {
     hint = '固件未暴露 connected_ssid；没有其它 profile，暂按正式 SSID 推断，但仍是推断而非证据。';
   } else if (kind === 'offline' && s.last_disconnect && s.last_disconnect !== 'none') {
@@ -199,7 +199,7 @@ function classify(st, cfgSsid, profiles) {
   if (residue.length) {
     residueWarn =
       '检测到 ' + residue.length + ' 个测试残留 profile（' + residue.join('、') + '）：' +
-      '它们是 T4 压测留下的 AP 名，同样会被自动回退选中。做无 IP 救援前必须一起删掉。';
+      '这些测试网络也可能被设备选为备用网络。';
   }
 
   return {
@@ -347,7 +347,7 @@ function renderText(d, meta) {
   const v = d.verdict || classify(st, d.cfgSsid, d.profiles);
 
   const lines = [];
-  lines.push('=== BLE 网络诊断（T4） ===');
+  lines.push('=== BLE 网络诊断 ===');
   if (m.time) lines.push('时间: ' + m.time);
   if (m.deviceName || m.deviceId) lines.push('设备: ' + (m.deviceName || '-') + ' / ' + (m.deviceId || '-'));
   if (m.sessionId !== undefined) lines.push('会话: #' + m.sessionId);
@@ -391,10 +391,10 @@ function renderText(d, meta) {
   );
   lines.push('正式配置 sta_ssid=' + (v.formalSsid || '<空>'));
   lines.push('已保存 profile: ' + (v.profiles.length ? v.profiles.join('、') : '（取不到或为空）'));
-  if (v.others.length) lines.push('非正式 profile（自动回退候选，救援前需删除）: ' + v.others.join('、'));
-  if (v.residue.length) lines.push('测试残留 profile（T4 压测遗留，需一并删除）: ' + v.residue.join('、'));
+  if (v.others.length) lines.push('非正式 profile（自动回退候选）: ' + v.others.join('、'));
+  if (v.residue.length) lines.push('测试残留 profile: ' + v.residue.join('、'));
   if (v.fallbackRisk) {
-    lines.push('风险: 存在自动回退可能，当前「在线」不能证明正式 AP 连着；T4 #14 需先清理上述 profile。');
+    lines.push('风险: 存在自动回退可能，当前「在线」不能证明正式 AP 连着。');
   }
   /* A1 看门狗证据（三态：介入 / 未发现介入计数 / 未获取） */
   const bt = btEvidence(d);
@@ -446,7 +446,7 @@ function cfgStateInfo(st) {
 }
 
 /**
- * 删除除 keepSsid 之外的所有已保存 profile（T4 无 IP 救援的前置条件）。
+ * 删除除 keepSsid 之外的所有已保存 profile。
  * 不删 keepSsid：它是救援后要恢复的目标；空 keepSsid 时拒绝执行，避免把设备清空。
  */async function cleanupProfiles(ctx, keepSsid) {
   const keep = String(keepSsid || '').trim();

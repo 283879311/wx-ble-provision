@@ -4,7 +4,6 @@ App({
   globalData: {
     bleReady: false,
     lastDeviceId: '',
-    cfgTarget: '', // 跳配置中心后直达的子页标记：'net' = 网络配置（用完即清）
   },
 
   onLaunch() {

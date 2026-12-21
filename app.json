@@ -7,13 +7,7 @@
     "pages/blecfg/blecfg",
     "pages/uartcfg/uartcfg",
     "pages/routes/routes",
-    "pages/accept/accept",
-    "pages/t3/t3",
-    "pages/t4/t4",
-    "pages/t5/t5",
-    "pages/stress/stress",
-    "pages/console/console",
-    "pages/t6/t6"
+    "pages/console/console"
   ],
   "window": {
     "backgroundTextStyle": "light",
@@ -35,10 +29,6 @@
       {
         "pagePath": "pages/provision/provision",
         "text": "配置"
-      },
-      {
-        "pagePath": "pages/accept/accept",
-        "text": "验收"
       },
       {
         "pagePath": "pages/console/console",

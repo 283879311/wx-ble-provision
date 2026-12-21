@@ -3,6 +3,26 @@
   "packOptions": {
     "ignore": [
       {
+        "value": "_verify",
+        "type": "folder"
+      },
+      {
+        "value": "docs",
+        "type": "folder"
+      },
+      {
+        "value": "STRESS-PLAN.md",
+        "type": "file"
+      },
+      {
+        "value": "utils/pframe.js",
+        "type": "file"
+      },
+      {
+        "value": "utils/probe401.js",
+        "type": "file"
+      },
+      {
         "value": "README.md",
         "type": "file"
       },

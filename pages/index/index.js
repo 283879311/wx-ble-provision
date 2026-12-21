@@ -232,7 +232,7 @@ Page({
     protocol.onLog = (dir, text, extra) => this.logProtocol(dir, text, extra);
     protocol.onSessionInvalidated = this._onSessionInvalidated;
 
-    // 别的页面（例如验收页的扫描项）可能已经停掉了扫描，这里以适配器真实状态为准
+    // 其他页面可能已经停掉了扫描，这里以适配器真实状态为准
     if (this.data.discovering && !ble.scanning) this.setData({ discovering: false });
 
     if (ble.connected) {
@@ -775,7 +775,6 @@ Page({
 
       // 连接后自动登录（勾选「记住密码」的存档存在才做，2026-11-06 用户要求）：
       // 存档不可用/被拒只提示，不重试不循环——表单始终在，用户可手动登录。
-      // 验收中心/T4 自动链路用自己的 ensureLink 登录，不受此影响。
       if (!protocol.loggedIn && credstore.hasSaved() && !identityWarn) {
         const s = credstore.loadSaved();
         try {
@@ -974,10 +973,6 @@ Page({
 
   onGoProvision() {
     wx.switchTab({ url: '/pages/provision/provision' });
-  },
-
-  onGoAccept() {
-    wx.switchTab({ url: '/pages/accept/accept' });
   },
 
   async onDisconnect() {
