@@ -73,6 +73,7 @@ Page({
     this._manualUntil = 0; // 页面主动断开的时间窗：事件落在窗内不算「设备断电」
     this._pageVisible = true;
     this._viewEpoch = 0;
+    this._disconnectSeq = 0; // 用户主动断开会取消此前的连接任务和待确认弹窗
     // 「记住密码」初始态：有存档即勾选（存量记录兼容）；无存档时预填出厂默认
     this.setData({ remember: credstore.hasSaved() });
     // 预填优先级：用户保存过的长期凭据（勾选记住密码时登录成功保存的）> 出厂默认 admin/123456
@@ -458,7 +459,7 @@ Page({
         if (!finishPrompt()) return;
         if (res.confirm && best) {
           this.log('sys', '按选择连接信号最强设备「' + (best.name || best.deviceId) + '」（' + best.rssi + 'dBm）');
-          this._link(best.deviceId, best.name, true);
+          this._link(best.deviceId, best.name, false);
         } else if (res.confirm && emptyWindow) {
           // 切换设备：暂停自动连接，打开扫描由用户挑；手动连接成功后自动恢复
           this._autoConnectPaused = true;
@@ -674,6 +675,10 @@ Page({
     // 协议 §2.1：设备连接后停止广播。连接态扫描到 0 台是正常现象，不是固件故障，
     // 所以这里直接引导「先断开再扫」，而不是让用户以为设备坏了。
     if (this.data.connected) {
+      const epoch = this._viewEpoch;
+      const session = ble.sessionId;
+      const device = ble.deviceId;
+      const seq = this._disconnectSeq;
       wx.showModal({
         title: '需要先断开',
         content:
@@ -681,8 +686,10 @@ Page({
         confirmText: '断开并扫描',
         cancelText: '取消',
         success: (res) => {
-          if (!res.confirm) return;
-          this._disconnectThenScan();
+          if (!res.confirm || !this._pageVisible || epoch !== this._viewEpoch ||
+              seq !== this._disconnectSeq || !ble.connected || ble.sessionId !== session ||
+              ble.deviceId !== device || this.data.connecting || this.data.reconnecting) return;
+          return this._disconnectThenScan();
         },
       });
       return;
@@ -691,8 +698,15 @@ Page({
   },
 
   async _disconnectThenScan() {
-    await this.onDisconnect();
+    const epoch = this._viewEpoch;
+    const session = ble.sessionId;
+    const scan = ble.stats.scanStarts;
+    if (!(await this.onDisconnect())) return;
+    const seq = this._disconnectSeq;
     await sleep(600); // 等设备侧恢复广播
+    if (!this._pageVisible || epoch !== this._viewEpoch || seq !== this._disconnectSeq ||
+        ble.sessionId !== session || ble.connected || this.data.connecting || this.data.reconnecting ||
+        ble.scanning || scan !== ble.stats.scanStarts) return;
     await this._startScan();
   },
 
@@ -747,7 +761,7 @@ Page({
     const name = e.currentTarget.dataset.name;
     if (!id || this.data.connecting || this.data.reconnecting) return;
     // 已连接的设备再点 = 断开（标签显示「断开」，整行都是断开热区）
-    if (id === this.data.connectedId) {
+    if (this.data.connected && id === this.data.connectedId) {
       await this.onDisconnect();
       return;
     }
@@ -755,14 +769,14 @@ Page({
     await this._link(id, name, false);
   },
 
-  /** 连接 -> 发现 -> 订阅（先 CMD 后 DATA）-> device.info（登录由用户在表单点「登录」触发；
-   *  autoLogin 参数为自动连接路径的兼容签名，现仅作标记，页面不再自动登录） */
-  async _link(deviceId, name, autoLogin) {
+  /** 连接、发现、订阅及身份查询。仅自动建立的链路在初始化失败后继续观察。 */
+  async _link(deviceId, name, retryOnFailure) {
     const epoch = this._viewEpoch;
+    const seq = this._disconnectSeq;
     const previous = ble.sessionId;
     let session;
     const active = () => this._pageVisible && epoch === this._viewEpoch &&
-      (session === undefined || session === ble.sessionId);
+      seq === this._disconnectSeq && (session === undefined || session === ble.sessionId);
     // 连接前收掉扫描态：ble.connect 内部会停底层扫描，这里同步页面 discovering
     // 与年龄 ticker，否则连接后按钮卡在「停止」、扫描键"没反应"（2026-10-29 用户反馈）
     await this.stopScan();
@@ -868,12 +882,23 @@ Page({
       this.setData({ connecting: '', errText: d.text, errHint: d.hint, reconnecting: false });
       this.log('err', '连接失败 [' + d.code + '] ' + d.text);
       wx.showToast({ title: d.text, icon: 'none' });
+      let closed = false;
       try {
-        await ble.disconnect();
+        closed = (await ble.disconnect()).closed;
       } catch (e2) {
-        /* 忽略 */
+        // 关闭结果不明时，保留原故障并提示用户检查链路。
       }
-      if (active()) this.setData({ connected: false });
+      if (!active()) return;
+      this.setData({ connected: false });
+      if (!closed) {
+        this._clearAcRetry();
+        this.setData({ errHint: '未确认原连接已关闭，请检查蓝牙连接后手动重试' });
+        return;
+      }
+      // 底层主动 close 包括初始化失败后的清理。事件处理器不会替它安排重试。
+      if (retryOnFailure && !ble.scanning && !this.data.connecting && !this.data.reconnecting) {
+        this._scheduleAcRetry(3000);
+      }
     }
   },
 
@@ -1045,19 +1070,28 @@ Page({
   },
 
   async onDisconnect() {
+    const seq = ++this._disconnectSeq;
+    const epoch = this._viewEpoch;
+    const session = ble.sessionId;
     this._manualUntil = Date.now() + 5000; // 页面主动断开：断连事件不算「设备断电」
     this.stopTokenTimer();
     this._stopHeartbeat();
     this._clearAcRetry();
     protocol.clearSession(false); // 主动断开：连凭据一起清掉
+    let closed = false;
     try {
-      await ble.disconnect();
+      closed = (await ble.disconnect()).closed;
     } catch (e) {
-      /* 忽略 */
+      // 未确认断开时不接着启动扫描。
     }
+    if (!this._pageVisible || epoch !== this._viewEpoch || seq !== this._disconnectSeq ||
+        session !== ble.sessionId) return false;
     this._devMap = {};
+    // 探测确认断开时可能没有系统断链事件，在这里也要释放连接按钮。
     this.setData({
       connected: false,
+      connecting: '',
+      reconnecting: false,
       loggedIn: false,
       connectedId: '',
       deviceName: '',
@@ -1071,6 +1105,7 @@ Page({
     });
     // 断开时回填长期凭据（保存过才有），方便随手重连
     this._refillFromSaved();
-    this.log('sys', '已断开连接');
+    this.log(closed ? 'sys' : 'err', closed ? '已断开连接' : '未确认断开，请检查蓝牙连接后重试');
+    return closed;
   },
 });

@@ -297,3 +297,155 @@ test('重新扫描后，旧 findDevice 不得采用新窗口的设备或停止�
     await b.stopScan();
   }
 });
+
+function devicePage(t) {
+  linked(ble);
+  ble.scanning = false;
+  page.onLoad();
+  page.setData({ connected: true, connectedId: ble.deviceId, connecting: '', reconnecting: false, discovering: false });
+  wx.closeBLEConnection = o => {
+    ble._onConnState({ deviceId: o.deviceId, connected: false });
+    o.success({});
+  };
+  t.after(() => {
+    onWait = null;
+    page.onUnload();
+    delete wx.closeBLEConnection;
+  });
+}
+
+for (const failure of ['discover', 'CMD_TX']) {
+  test('自动连接 ' + failure + ' 失败后清理原链路并恢复观察', async t => {
+    devicePage(t);
+    const fail = async () => { throw new Error('GATT unavailable'); };
+    t.mock.method(ble, 'discover', failure === 'discover' ? fail : async () => ({ chars: {} }));
+    t.mock.method(page, '_logResolved', () => {});
+    const subscribe = t.mock.method(ble, 'subscribe', fail);
+    const retry = t.mock.method(page, '_scheduleAcRetry');
+    await page._link(ble.deviceId, ble.deviceName, true);
+    assert.equal(subscribe.mock.callCount(), failure === 'discover' ? 0 : 1);
+    if (failure === 'CMD_TX') assert.equal(subscribe.mock.calls[0].arguments[0], 'CMD_TX');
+    assert.equal(ble.connected, false);
+    assert.equal(retry.mock.callCount(), 1);
+    assert.ok(page._acRetryTimer);
+    page.onHide();
+    assert.ok(!page._acRetryTimer);
+  });
+}
+
+test('用户在发现期间主动断开，迟到的失败不得重复关闭或重试', async t => {
+  devicePage(t);
+  let fail;
+  t.mock.method(ble, 'discover', () => new Promise((resolve, reject) => { fail = reject; }));
+  const close = t.mock.method(ble, 'disconnect');
+  const pending = page._link(ble.deviceId, ble.deviceName, true);
+  await new Promise(resolve => setImmediate(resolve));
+  await page.onDisconnect();
+  fail(new Error('late discovery'));
+  await pending;
+  assert.equal(close.mock.callCount(), 1);
+  assert.ok(!page._acRetryTimer);
+});
+
+test('离页再返回或换链后，旧确认弹窗不能断开当前设备', async t => {
+  devicePage(t);
+  let confirm;
+  wx.showModal = o => { confirm = o.success; };
+  const close = t.mock.method(ble, 'disconnect');
+  await page.onToggleScan();
+  page.onHide();
+  page._pageVisible = true;
+  await confirm({ confirm: true });
+  await page.onToggleScan();
+  ble.sessionId++;
+  await confirm({ confirm: true });
+  assert.equal(close.mock.callCount(), 0);
+  assert.equal(ble.connected, true);
+});
+
+test('断开完成晚于换链，保留新页面状态且不发起扫描', async t => {
+  devicePage(t);
+  let finish;
+  t.mock.method(ble, 'disconnect', () => new Promise(resolve => { finish = resolve; }));
+  const scan = t.mock.method(page, '_startScan', async () => {});
+  const pending = page._disconnectThenScan();
+  ble.sessionId++;
+  ble.deviceId = 'next';
+  page.setData({ connectedId: 'next', connected: true, loggedIn: true });
+  finish({ closed: true });
+  await pending;
+  assert.equal(page.data.connectedId, 'next');
+  assert.ok(page.data.connected && page.data.loggedIn);
+  assert.equal(scan.mock.callCount(), 0);
+});
+
+test('断开后等待广播期间离页、换链或已另行扫描时取消旧扫描', async t => {
+  devicePage(t);
+  const scan = t.mock.method(page, '_startScan', async () => {});
+  for (const reason of ['hidden', 'session', 'scan']) {
+    linked(ble);
+    page._pageVisible = true;
+    onWait = async ms => {
+      assert.equal(ms, 600);
+      if (reason === 'hidden') { page.onHide(); page._pageVisible = true; }
+      if (reason === 'session') ble.sessionId++;
+      if (reason === 'scan') ble.stats.scanStarts++;
+    };
+    await page._disconnectThenScan();
+    assert.equal(scan.mock.callCount(), 0, reason);
+  }
+});
+
+test('正常确认后只启动一次扫描，不额外自动重连', async t => {
+  devicePage(t);
+  let confirm;
+  wx.showModal = o => { confirm = o.success; };
+  const scan = t.mock.method(page, '_startScan', async () => {});
+  await page.onToggleScan();
+  await confirm({ confirm: true });
+  assert.equal(ble.connected, false);
+  assert.equal(scan.mock.callCount(), 1);
+  assert.ok(!page._acRetryTimer);
+});
+
+test('未确认断开时不启动扫描', async t => {
+  devicePage(t);
+  const scan = t.mock.method(page, '_startScan', async () => {});
+  t.mock.method(ble, 'disconnect', async () => { ble.connected = false; return { closed: false }; });
+  await page._disconnectThenScan();
+  assert.equal(scan.mock.callCount(), 0);
+});
+
+test('仅靠探测确认关闭时，释放连接按钮并允许重新扫描', async t => {
+  devicePage(t);
+  page.setData({ connecting: ble.deviceId, reconnecting: true });
+  t.mock.method(ble, 'disconnect', async () => {
+    ble.connected = false;
+    return { closed: true, eventSeen: false, probeGone: true };
+  });
+  const scan = t.mock.method(page, '_startScan', async () => {});
+  await page._disconnectThenScan();
+  assert.equal(page.data.connecting, '');
+  assert.equal(page.data.reconnecting, false);
+  assert.equal(scan.mock.callCount(), 1);
+});
+
+test('自动连接失败且未确认清理完成时提示手动检查，不重启观察', async t => {
+  devicePage(t);
+  t.mock.method(ble, 'discover', async () => { throw new Error('discover'); });
+  t.mock.method(ble, 'disconnect', async () => { ble.connected = false; return { closed: false }; });
+  await page._link(ble.deviceId, ble.deviceName, true);
+  assert.match(page.data.errHint, /未确认/);
+  assert.ok(!page._acRetryTimer);
+});
+
+test('断链后点选原设备会尝试连接，不会再次执行断开', async t => {
+  devicePage(t);
+  const id = ble.deviceId;
+  ble._onConnState({ deviceId: id, connected: false });
+  const connect = t.mock.method(page, '_link', async () => {});
+  const close = t.mock.method(ble, 'disconnect');
+  await page.onConnect({ currentTarget: { dataset: { id, name: ble.deviceName } } });
+  assert.equal(connect.mock.callCount(), 1);
+  assert.equal(close.mock.callCount(), 0);
+});
