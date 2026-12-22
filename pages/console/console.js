@@ -1,6 +1,7 @@
 const { ble, protocol } = require('../../utils/session');
 const { describe } = require('../../utils/errors');
 const { stamp } = require('../../utils/util');
+const { withLoopback } = require('../../utils/loopback');
 const { equals } = require('../../utils/bytes');
 
 const PRESETS = [
@@ -25,6 +26,7 @@ Page({
     presets: PRESETS,
     input: PRESETS[0].text,
     sending: false,
+    testing: false,
     logs: [],
     scrollTo: '',
     stats: { notifyCount: 0, notifyBytes: 0, fragments: '-', chunks: 0, objects: 0, dataFrames: 0 },
@@ -34,6 +36,7 @@ Page({
   },
 
   onLoad() {
+    this._viewEpoch = 0;
     this._onData = (bytes) => this.collectData(bytes);
   },
 
@@ -55,6 +58,7 @@ Page({
   },
 
   onHide() {
+    this._viewEpoch++;
     protocol.onLog = null;
     protocol.onSessionInvalidated = null;
     ble.off('data', this._onData);
@@ -62,6 +66,7 @@ Page({
   },
 
   onUnload() {
+    this._viewEpoch++;
     protocol.onLog = null;
     protocol.onSessionInvalidated = null;
     ble.off('data', this._onData);
@@ -143,7 +148,7 @@ Page({
   },
 
   async onSend() {
-    if (this.data.sending) return;
+    if (this.data.sending || this.data.testing) return;
     if (!ble.connected) {
       wx.showToast({ title: '蓝牙未连接', icon: 'none' });
       return;
@@ -162,6 +167,7 @@ Page({
   },
 
   async onRelogin() {
+    if (this.data.testing) return;
     try {
       await protocol.relogin();
       this.log('sys', '重新登录成功');
@@ -192,6 +198,8 @@ Page({
   },
 
   async onLoopback(e) {
+    if (this.data.testing || this.data.sending) return;
+    this.setData({ sending: true });
     const enabled = e.currentTarget.dataset.enabled === true || e.currentTarget.dataset.enabled === 'true';
     try {
       const data = await protocol.dataLoopback(enabled);
@@ -199,6 +207,8 @@ Page({
     } catch (err) {
       const d = describe(err);
       this.log('err', 'data.loopback 失败 [' + d.code + '] ' + d.text);
+    } finally {
+      this.setData({ sending: false });
     }
   },
 
@@ -207,60 +217,56 @@ Page({
    * 注意：DATA 无帧头/序号/ACK，失败是已知边界，不代表协议异常。
    */
   async onDataTest(e) {
-    if (!ble.connected) {
-      wx.showToast({ title: '蓝牙未连接', icon: 'none' });
+    if (this.data.testing || this.data.sending) return;
+    if (!ble.connected || !protocol.loggedIn) {
+      wx.showToast({ title: '请先连接并登录', icon: 'none' });
       return;
     }
+    const epoch = this._viewEpoch;
+    const session = ble.sessionId;
+    const cancelled = () => epoch !== this._viewEpoch;
     const size = Number(e.currentTarget.dataset.size) || 20;
-    this.setData({ dataResult: '进行中…', dataResultKind: '' });
-
+    this.setData({ testing: true, dataResult: '进行中…', dataResultKind: '' });
     try {
       await this.ensureDataSubscribed();
-      await protocol.dataLoopback(true);
-
-      const payload = new Uint8Array(size);
-      for (let i = 0; i < size; i++) payload[i] = (i * 7 + 13) & 0xff;
-
-      this._dataExpect = payload;
-      this._dataGot = new Uint8Array(0);
-
-      const t0 = Date.now();
-      await ble.write('DATA_RX', payload);
-      const arrived = await this.waitData(size, 3000);
-      const elapsed = Date.now() - t0;
-
-      if (!arrived) {
-        this.setData({
-          dataResult: '超时：写入 ' + size + 'B，3s 内未回环（' + this._dataGot.length + 'B）',
-          dataResultKind: 'err',
-        });
-        this.log('err', 'DATA ' + size + 'B 回环超时');
-      } else {
-        const ok = equals(payload, this._dataGot.slice(0, size));
-        this.setData({
-          dataResult: (ok ? 'PASS' : 'FAIL') + '：' + size + 'B / 收到 ' + this._dataGot.length + 'B / ' + elapsed + 'ms',
-          dataResultKind: ok ? 'ok' : 'err',
-        });
-        this.log(ok ? 'sys' : 'err', 'DATA ' + size + 'B 逐字节比对 ' + (ok ? '一致' : '不一致'));
-      }
-
-      this._dataExpect = null;
-      await protocol.dataLoopback(false);
-      this.log('sys', '已关闭 data.loopback');
+      if (cancelled() || ble.sessionId !== session) throw new Error('页面或连接已变化，测试中止');
+      const { result, original } = await withLoopback(ble, protocol, async check => {
+        const payload = new Uint8Array(size);
+        for (let i = 0; i < size; i++) payload[i] = (i * 7 + 13) & 0xff;
+        this._dataExpect = payload;
+        this._dataGot = new Uint8Array(0);
+        try {
+          const started = Date.now();
+          await ble.write('DATA_RX', payload);
+          check();
+          const arrived = await this.waitData(size, 3000, check);
+          if (!arrived) throw new Error('回环超时，收到 ' + this._dataGot.length + '/' + size + ' B');
+          if (!equals(payload, this._dataGot)) throw new Error('回环长度或内容不一致');
+          return Date.now() - started;
+        } finally {
+          this._dataExpect = null;
+          this._dataGot = null;
+        }
+      }, cancelled);
+      const text = 'PASS · ' + size + ' B · ' + result + ' ms · 已核对原回环状态为' + (original ? '开' : '关');
+      this.setData({ dataResult: text, dataResultKind: 'ok' });
+      this.log('sys', text);
     } catch (err) {
-      const d = describe(err);
-      this._dataExpect = null;
-      this.setData({ dataResult: '异常：' + d.text, dataResultKind: 'err' });
-      this.log('err', 'DATA 测试失败 [' + d.code + '] ' + d.text);
+      const text = '回环测试未通过：' + describe(err).text;
+      this.setData({ dataResult: text, dataResultKind: 'err' });
+      this.log('err', text);
+    } finally {
+      this.setData({ testing: false });
+      this.updateStats();
     }
-    this.updateStats();
   },
 
-  waitData(size, timeoutMs) {
+  waitData(size, timeoutMs, check) {
     const self = this;
-    return new Promise(function (resolve) {
+    return new Promise(function (resolve, reject) {
       const started = Date.now();
       const tick = function () {
+        try { check(); } catch (err) { reject(err); return; }
         if (self._dataGot && self._dataGot.length >= size) {
           resolve(true);
           return;

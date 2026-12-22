@@ -107,7 +107,15 @@ function readDatapipe(cfg) {
       typeof dp.mqtt_exclusive !== 'boolean') throw new Error('设备未返回完整的路由状态');
   const saved = normalizeMasks(dp.saved);
   const effective = normalizeMasks(dp.effective);
-  return { saved, effective, loopback: dp.loopback, exclusive: dp.mqtt_exclusive,
+  // 回环重写的是生效路由，UART 独占仍按保存路由判定。
+  const expected = dp.loopback ? PORTS : saved;
+  const issues = [];
+  if (SOURCES.some(s => effective[s.key] !== expected[s.key])) {
+    issues.push(dp.loopback ? '回环生效位图应为 1/2/4' : '保存值与生效值不一致');
+  }
+  const exclusive = maskHas(saved.mqtt, 'uart1') && !maskHas(saved.ble, 'uart1');
+  if (exclusive !== dp.mqtt_exclusive) issues.push('MQTT 独占标志与保存位图不一致');
+  return { saved, effective, issues, loopback: dp.loopback, exclusive: dp.mqtt_exclusive,
     mismatch: SOURCES.some(s => saved[s.key] !== effective[s.key]) };
 }
 

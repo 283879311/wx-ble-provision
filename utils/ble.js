@@ -208,6 +208,7 @@ class BleManager {
       chunkSizes: [],
       otherNotify: 0,
       disconnects: 0, // 被动断链（非本端主动 close）
+      localLinkLosses: 0, // 客户端探测判离线，不代表系统已上报断开
       manualDisconnects: 0, // 本端主动断开
       linkCloseConfirmed: 0, // 本机确认关闭（系统事件/探测）次数
       advConfirmed: 0, // 设备侧确认：断开后重新扫到广播的次数
@@ -326,8 +327,9 @@ class BleManager {
       this.connected = false;
       this._resetGatt();
       if (was) {
-        this.stats.disconnects += 1;
-        this.emit('disconnected', { deviceId: this.deviceId || res.deviceId });
+        const manual = this._closingSession === this.sessionId;
+        if (!manual) this.stats.disconnects += 1;
+        this.emit('disconnected', { deviceId: this.deviceId || res.deviceId, manual: manual });
       }
       // 主动断开时等的是这个事件：链路已被系统确认断开（而不是我们自己在本地改标志位）
       if (this._linkWait) this._linkWait('event');
@@ -411,22 +413,24 @@ class BleManager {
       }
     });
 
-    let startedScan = false;
+    let startedScan = 0;
     try {
-      await this.startScan();
-      startedScan = true;
+      if (await this.startScan() === false) {
+        throw new BleError('scan_cancelled', '扫描已被新任务接管');
+      }
+      startedScan = this.stats.scanStarts;
     } catch (e) {
       // 已经在扫描（比如用户手动开着）：直接复用当前扫描窗口
-      if (!this.scanning) {
+      if (e.code === 'scan_cancelled' || !this.scanning) {
         off();
         return { seen: false, ms: 0, name: '', rssi: 0, error: (e && (e.errMsg || e.message)) || String(e) };
       }
     }
 
-    while (!seen && Date.now() - started < limit) {
+    while (!seen && (!startedScan || startedScan === this.stats.scanStarts) && Date.now() - started < limit) {
       await sleep(200);
     }
-    if (startedScan) {
+    if (startedScan && startedScan === this.stats.scanStarts) {
       try {
         await this.stopScan();
       } catch (e) {
@@ -435,6 +439,9 @@ class BleManager {
     }
     off();
 
+    if (startedScan && startedScan !== this.stats.scanStarts) {
+      return { seen: false, ms: Date.now() - started, name: '', rssi: 0, error: '扫描已被新任务接管' };
+    }
     if (seen) this.stats.advConfirmed += 1;
     return {
       seen: !!seen,
@@ -510,29 +517,32 @@ class BleManager {
       });
     });
 
-    let ownScan = false;
+    let ownScan = 0;
     try {
-      await this.startScan();
-      ownScan = true;
+      if (await this.startScan() === false) {
+        throw new BleError('scan_cancelled', '扫描已被新任务接管');
+      }
+      ownScan = this.stats.scanStarts;
     } catch (e) {
-      if (!this.scanning) {
+      if (e.code === 'scan_cancelled' || !this.scanning) {
         off();
         throw e;
       }
     }
 
+    const current = () => !ownScan || ownScan === this.stats.scanStarts;
     if (!o.deviceId && !o.name) {
       // 没有历史目标：收到第一台就当结果
-      while (!any && Date.now() - started < limit) await sleep(120);
+      while (!any && current() && Date.now() - started < limit) await sleep(120);
     } else {
-      while (!exact && Date.now() - started < limit) {
+      while (!exact && current() && Date.now() - started < limit) {
         // 精确目标没等到，但已经扫到别的 NUS 设备：最多再等 4s 就先用它
         if (any && Date.now() - started > Math.min(4000, limit)) break;
         await sleep(120);
       }
     }
 
-    if (ownScan) {
+    if (ownScan && ownScan === this.stats.scanStarts) {
       try {
         await this.stopScan();
       } catch (e) {
@@ -541,6 +551,7 @@ class BleManager {
     }
     off();
 
+    if (!current()) throw new BleError('scan_cancelled', '扫描已被新任务接管');
     const d = exact || any;
     if (!d) return null;
     return {
@@ -604,13 +615,16 @@ class BleManager {
 
   /* ---------------- 扫描 ---------------- */
 
-  async startScan() {
+  async startScan(active) {
     const self = this;
     const note = function (err) {
       self.stats.scanFailures += 1;
       self.stats.lastScanError = (err && (err.errMsg || err.code || err.message)) || String(err);
     };
+    if (active && !active()) return false;
     this.stats.scanStarts += 1;
+    const request = this.stats.scanStarts;
+    const current = () => request === this.stats.scanStarts && (!active || active());
     try {
       await wxCall('startBluetoothDevicesDiscovery', {
         services: [NUS_SERVICE],
@@ -621,8 +635,10 @@ class BleManager {
          errCode 10008「系统异常，请重试」，扫描根本没起来——验收必须能区分
          「设备不广播」和「手机侧配额把扫描掐了」，否则会误判成设备侧缺陷。 */
       note(err);
+      if (!current()) return false;
       await this.stopScan();
       await sleep(200);
+      if (!current()) return false;
       try {
         await wxCall('startBluetoothDevicesDiscovery', {
           services: [NUS_SERVICE],
@@ -633,26 +649,35 @@ class BleManager {
         throw err2;
       }
     }
+    if (request !== this.stats.scanStarts) return false;
+    if (active && !active()) {
+      await this.stopScan();
+      return false;
+    }
     this.scanning = true;
+    return true;
   }
 
   async stopScan() {
+    const request = this.stats.scanStarts;
     try {
       await wxCall('stopBluetoothDevicesDiscovery');
     } catch (e) {
       /* 未在扫描时会失败，忽略 */
     }
-    this.scanning = false;
+    if (request === this.stats.scanStarts) this.scanning = false;
   }
 
   /* ---------------- 连接 / 发现 ---------------- */
 
-  async connect(deviceId, name) {
+  async connect(deviceId, name, active) {
     // 幂等：自动连接流程已建好同一设备的链路时，页面级 _link 直接复用，不拆线重连
     if (this.deviceId === deviceId && this.connected) return true;
+    const previous = this.sessionId;
     await this.stopScan();
     // stopScan 后立刻 create 在部分安卓机型上会 10003：给蓝牙协议栈留收尾时间
     await sleep(300);
+    if (previous !== this.sessionId || (active && !active())) return false;
     if (this.deviceId) {
       try {
         await wxCall('closeBLEConnection', { deviceId: this.deviceId });
@@ -660,10 +685,12 @@ class BleManager {
         /* 旧连接可能已失效 */
       }
     }
+    if (previous !== this.sessionId || (active && !active())) return false;
     this.deviceId = deviceId;
     this.deviceName = name || '';
     this.connected = false;
     this._beginSession();
+    const session = this.sessionId;
 
     /* close→connect、scan→connect 的系统时序问题（10003/10012）用退避重试兜底：
      * 真机常见「第一次失败、再点一次就连上」，根因多是 400ms 级退避太短——
@@ -671,6 +698,7 @@ class BleManager {
     const backoffs = [800, 1600];
     let lastErr = null;
     for (let i = 0; i <= backoffs.length; i++) {
+      if (session !== this.sessionId || this.deviceId !== deviceId || (active && !active())) return false;
       try {
         await wxCall('createBLEConnection', { deviceId: deviceId, timeout: 12000 });
         lastErr = null;
@@ -680,7 +708,15 @@ class BleManager {
         if (i < backoffs.length) await sleep(backoffs[i]);
       }
     }
-    if (lastErr) throw lastErr;
+    if (this.sessionId !== session || this.deviceId !== deviceId) return false;
+    if (lastErr) {
+      lastErr.attemptSession = session;
+      throw lastErr;
+    }
+    if (active && !active()) {
+      await this.disconnect();
+      return false;
+    }
     this.connected = true;
     /* 通知会话层链路建立：Protocol.onLinkUp 据此作废旧 token（每次重连必须重新 auth.login） */
     this.emit('connected', { deviceId: deviceId, name: this.deviceName });
@@ -766,8 +802,16 @@ class BleManager {
     return picked;
   }
 
+  _assertSession(session) {
+    if (!this.connected || this.sessionId !== session) {
+      throw new BleError('disconnected', '原蓝牙会话已结束');
+    }
+  }
+
   async discover() {
+    const session = this.sessionId;
     const svcRes = await wxCall('getBLEDeviceServices', { deviceId: this.deviceId });
+    this._assertSession(session);
     const services = svcRes.services || [];
 
     let chosen = null;
@@ -786,6 +830,7 @@ class BleManager {
       source = 'property';
       for (let i = 0; i < services.length; i++) {
         const list = await this._charsOf(services[i].uuid);
+        this._assertSession(session);
         const writes = list.filter(function (c) {
           return canWrite(c.properties);
         }).length;
@@ -807,8 +852,9 @@ class BleManager {
       );
     }
 
-    this.serviceId = chosen.uuid;
     if (!chars) chars = await this._charsOf(chosen.uuid);
+    this._assertSession(session);
+    this.serviceId = chosen.uuid;
 
     const picked = this._resolveChars(chars);
     const missing = CHAR_KEYS.filter(function (k) {
@@ -856,6 +902,7 @@ class BleManager {
 
   /** 必须先订阅 CMD TX 再写 CMD RX；DATA 同理先订阅 DATA TX */
   async subscribe(key) {
+    const session = this.sessionId;
     const ch = this.resolved && this.resolved.chars[key];
     if (!ch) throw new BleError('characteristic_missing', '未找到特征 ' + key);
     if (!canNotify(ch.properties)) {
@@ -867,11 +914,13 @@ class BleManager {
       serviceId: this.serviceId,
       characteristicId: ch.id,
     });
+    this._assertSession(session);
     this.subscribed[key] = true;
     return true;
   }
 
   async unsubscribe(key) {
+    const session = this.sessionId;
     const ch = this.resolved && this.resolved.chars[key];
     if (!ch) return false;
     try {
@@ -882,8 +931,10 @@ class BleManager {
         characteristicId: ch.id,
       });
     } catch (e) {
-      /* 忽略 */
+      // 微信没有确认退订，保留原订阅记录，调用方不能把静默当作退订成功。
+      return false;
     }
+    if (!this.connected || session !== this.sessionId) return false;
     delete this.subscribed[key];
     return true;
   }
@@ -927,8 +978,10 @@ class BleManager {
     const props = ch.properties || {};
     const writeType = props.write ? 'write' : props.writeNoResponse ? 'writeNoResponse' : 'write';
 
+    const session = this.sessionId;
     return this._withLock(key, async () => {
       for (let offset = 0; offset < data.length; offset += CHUNK_SIZE) {
+        this._assertSession(session);
         const end = Math.min(offset + CHUNK_SIZE, data.length);
         const slice = data.slice(offset, end); // 独立 buffer，长度精确
         const params = {
@@ -975,6 +1028,7 @@ class BleManager {
    */
   notifyLinkLost(reason) {
     if (!this.connected) return false;
+    this.stats.localLinkLosses += 1;
     this.connected = false;
     const id = this.deviceId;
     this._resetGatt();
@@ -1014,6 +1068,8 @@ class BleManager {
     let apiError = '';
 
     attempts += 1;
+    const session = this.sessionId;
+    this._closingSession = session;
     const waiter = this._armLinkCloseWait(4000);
     try {
       await wxCall('closeBLEConnection', { deviceId: id });
@@ -1031,12 +1087,15 @@ class BleManager {
 
     const closed = eventSeen || probeGone;
 
-    this.connected = false;
-    this._resetGatt();
+    if (this._closingSession === session) this._closingSession = null;
     this.stats.manualDisconnects += 1;
     if (closed) this.stats.linkCloseConfirmed += 1;
-    this.deviceId = '';
-    this.deviceName = '';
+    if (session === this.sessionId) {
+      this.connected = false;
+      this._resetGatt();
+      this.deviceId = '';
+      this.deviceName = '';
+    }
     return {
       closed: closed,
       eventSeen: eventSeen,
@@ -1080,6 +1139,7 @@ class BleManager {
       scanStarts: this.stats.scanStarts,
       scanFailures: this.stats.scanFailures,
       disconnects: this.stats.disconnects,
+      localLinkLosses: this.stats.localLinkLosses,
       manualDisconnects: this.stats.manualDisconnects,
       linkCloseConfirmed: this.stats.linkCloseConfirmed,
       advConfirmed: this.stats.advConfirmed,
@@ -1110,6 +1170,7 @@ class BleManager {
       chunkSizes: this.stats.chunkSizes.slice(),
       otherNotify: this.stats.otherNotify,
       disconnects: this.stats.disconnects,
+      localLinkLosses: this.stats.localLinkLosses,
       manualDisconnects: this.stats.manualDisconnects,
       linkCloseConfirmed: this.stats.linkCloseConfirmed,
       advConfirmed: this.stats.advConfirmed,

@@ -3,7 +3,7 @@ const { describe } = require('../../utils/errors');
 const { stamp } = require('../../utils/util');
 const busy = require('../../utils/busy');
 const { ensureLink } = require('../../utils/link');
-const { PARITY, readSaved, buildUartPatch, driverMatches, frameText, buildRuntimeRows } = require('../../utils/uart_runtime');
+const { PARITY, readSaved, buildUartPatch, runtimeIssue, frameText, buildRuntimeRows } = require('../../utils/uart_runtime');
 
 /**
  * UART 配置（配置中心 · 独立页）
@@ -290,12 +290,12 @@ Page({
       const state = await this._fetchUartState();
       this._applyUartConfig(state);
       this._applyRuntime(state.rt, state.rtErr, state.u);
-      const ok = driverMatches(state.u, state.rt);
+      const issue = runtimeIssue(state.u, state.rt);
       this.setData({
-        trace: ok ? '已读取 UART 保存参数，驱动实际值一致' : '已读取保存参数，驱动状态未确认一致',
-        traceKind: ok ? 'ok' : 'err',
+        trace: issue || '已读取 UART 保存参数，驱动实际值一致',
+        traceKind: issue ? 'err' : 'ok',
       });
-      this.log(ok ? 'sys' : 'err', this.data.trace + ' baud=' + state.saved.baud);
+      this.log(issue ? 'err' : 'sys', this.data.trace + ' baud=' + state.saved.baud);
     } catch (err) {
       const d = describe(err);
       this.setData({ trace: '查询失败：' + d.text, traceKind: 'err' });
@@ -313,11 +313,11 @@ Page({
     try {
       const rt = await protocol.uartRuntime();
       this._applyRuntime(rt, null, this._savedConfig);
-      const matches = driverMatches(this._savedConfig, rt);
+      const issue = runtimeIssue(this._savedConfig, rt);
       this.setData({
         runtimeRefreshing: false, saveResult: '',
-        trace: matches ? '驱动与上次查询的保存参数一致' : '驱动状态有变化，请重新查询 UART',
-        traceKind: matches ? 'ok' : 'err',
+        trace: issue || '驱动与上次查询的保存参数一致',
+        traceKind: issue ? 'err' : 'ok',
       });
       this.log('sys', 'uart.runtime 刷新：rx_seq=' + (rt.rx_sequence !== undefined ? rt.rx_sequence : '-') +
         ' tx_seq=' + (rt.tx_sequence !== undefined ? rt.tx_sequence : '-'));
@@ -404,7 +404,6 @@ Page({
     const { saved, rt, rtErr, u } = state;
     this._applyRuntime(rt, rtErr, u);
     const savedOk = Object.keys(buildUartPatch(saved, form)).length === 0;
-    const activeOk = driverMatches(u, rt);
     const result = 'saved=true · applied=' + resp.applied +
       ' · restart_required=' + resp.restart_required +
       (reboot && reconnected ? ' · 重启后回读 ' : ' · 回读 ') + (savedOk ? '一致' : '不一致') +
@@ -412,7 +411,7 @@ Page({
     let issue = '';
     if (!savedOk) issue = '设备保存值与提交参数不一致';
     else if (rtErr) issue = '读取驱动失败：' + rtErr.text;
-    else if (!activeOk) issue = '驱动未就绪或实际参数与保存值不一致';
+    else issue = runtimeIssue(u, rt);
     if (reboot && !reconnected) issue = '未观察到断链，重启状态未确认' + (issue ? '。' + issue : '');
     if (!issue) this._applyUartConfig(state);
     const trace = issue ? issue + '。请重新查询 UART' : '配置已保存，驱动实际参数与提交值一致';

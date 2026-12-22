@@ -325,6 +325,13 @@ class Protocol {
     if (wait > 0) await sleep(wait);
   }
 
+  // 命令可能在节流、续期或限频等待期间换链。旧请求不得转到新连接上。
+  _checkSession(session) {
+    if (this.ble.sessionId !== session || this.ble.connected === false) {
+      throw new ProtocolError('disconnected', '原蓝牙会话已结束');
+    }
+  }
+
   /** 注册一个待响应槽；返回 { promise, resolve, reject, timer } */
   _register(id, cmd) {
     /* 同一 id 不允许覆盖在途槽：旧 entry 的超时回调带「被顶替即返回」保护，
@@ -375,7 +382,9 @@ class Protocol {
       throw new ProtocolError('line_too_long', '命令 ' + bytes.length + 'B 超过 ' + MAX_LINE_BYTES + 'B 上限');
     }
 
+    const session = this.ble.sessionId;
     await this._throttle();
+    this._checkSession(session);
     const entry = this._register(job.id, job.cmd);
     // 立刻挂上处理器：避免超时/断连早于 await 造成 unhandled rejection
     const settled = entry.promise.then(
@@ -424,7 +433,7 @@ class Protocol {
            后面 → JSON 解析失败 → 设备回 invalid_json 或干脆不回，客户端看到的是
            「下一条命令莫名 timeout」。发一个裸换行把残行顶出去，让下一条命令从
            干净的行首开始（设备对空行是忽略/报错，不会执行任何东西）。 */
-        await this._flushPartialLine();
+        if (session === this.ble.sessionId) await this._flushPartialLine();
         throw writeErr;
       }
       this.stats.writeAckLost += 1;
@@ -466,6 +475,7 @@ class Protocol {
    * @param {{timeout?:number, token?:string, noAuthRetry?:boolean, noRateRetry?:boolean}} [opts]
    */
   async _callDetailed(cmd, args, opts) {
+    const session = this.ble.sessionId;
     const options = opts || {};
     const id = options.id === undefined ? String(++this.seq) : String(options.id);
     const needsToken = cmd !== 'auth.login' && cmd !== 'device.info';
@@ -492,6 +502,7 @@ class Protocol {
       }
     }
 
+    this._checkSession(session);
     // 续期之后再取 token，保证请求带的是最新会话 token
     // 注意（#23 实验依赖）：body 与 token 必须在这里同步定型，不能挪到任何 await 之后。
     // utils/probe401.js 的「可控迟到 401」正是靠「调用返回瞬间 body 已含旧 token」来构造
@@ -524,8 +535,10 @@ class Protocol {
         (err.code === 'unauthorized' || err.code === 'auth_required') &&
         cmd !== 'auth.login' && usingSessionToken && !options.noAuthRetry && this.hasCredentials()
       ) {
+        this._checkSession(session);
         this.stats.authRetries += 1;
         await this.login(this.credentials.username, this.credentials.password);
+        this._checkSession(session);
         return this._callDetailed(cmd, args, Object.assign({}, options, { noAuthRetry: true, token: undefined, id: undefined }));
       }
       if (
@@ -542,6 +555,7 @@ class Protocol {
       if (err.code === 'rate_limited' && !options.noRateRetry) {
         this.stats.rateRetries += 1;
         await sleep(350);
+        this._checkSession(session);
         return this._callDetailed(cmd, args, Object.assign({}, options, { noRateRetry: true, id: undefined }));
       }
       throw err;
@@ -706,7 +720,8 @@ class Protocol {
   login(username, password) {
     if (!username) return Promise.reject(new ProtocolError('invalid_argument', '请输入管理员账号'));
     const pw = password || '';
-    const key = username + '\u0000' + pw;
+    const session = this.ble.sessionId;
+    const key = session + ':' + username + '\u0000' + pw;
     // 同凭据在途：直接复用，不再发第二条 auth.login
     if (this._loginActiveKey === key && this._loginActivePromise) {
       return this._loginActivePromise;
@@ -718,8 +733,8 @@ class Protocol {
     this._loginActivePromise = p;
     const prev = this._loginTail || Promise.resolve();
     prev.then(
-      () => this._doLogin(username, pw).then(resolveP, rejectP),
-      () => this._doLogin(username, pw).then(resolveP, rejectP)
+      () => this._doLogin(username, pw, session).then(resolveP, rejectP),
+      () => this._doLogin(username, pw, session).then(resolveP, rejectP)
     );
     const done = () => {
       if (this._loginActiveKey === key) {
@@ -733,12 +748,14 @@ class Protocol {
   }
 
   /** 登录执行体：只应由 login() 调用，外部一律走 login()。 */
-  async _doLogin(username, password) {
+  async _doLogin(username, password, session) {
+    this._checkSession(session);
     const data = await this._call(
       'auth.login',
       { username: username, password: password || '' },
       { timeout: TIMEOUTS['auth.login'], noAuthRetry: true }
     );
+    this._checkSession(session);
     if (!data || !data.token) throw new ProtocolError('unauthorized', '设备未返回 token');
     this.token = data.token;
     this.tokenExpiresAt = Date.now() + (data.expires_in || 600) * 1000;

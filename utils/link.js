@@ -96,6 +96,10 @@ function compareIdentity(target, device) {
 async function ensureLink(ble, protocol, opts) {
   const o = opts || {};
   const target = o.target || {};
+  let session = ble.sessionId;
+  const checkSession = () => {
+    if (session !== ble.sessionId) throw new Error('蓝牙会话已切换，请重新确认设备');
+  };
   const step = typeof o.onStep === 'function' ? o.onStep : function () {};
   const started = Date.now();
   const out = {
@@ -133,6 +137,7 @@ async function ensureLink(ble, protocol, opts) {
     }
 
     /* 1) 找设备：已连接且链路真的还在，就直接用当前链路 */
+    checkSession();
     let dev = null;
     if (ble.connected && ble.deviceId) {
       out.stage = 'probe';
@@ -145,6 +150,7 @@ async function ensureLink(ble, protocol, opts) {
         await ble.discover(); // 能读到服务 = 链路真的还在
         dev = { deviceId: ble.deviceId, name: ble.deviceName, exact: true };
       } catch (e) {
+        checkSession();
         // 页面以为还连着、其实已经断了（真机断连后状态可能滞后）：拆掉重扫
         try {
           await ble.disconnect();
@@ -156,6 +162,7 @@ async function ensureLink(ble, protocol, opts) {
          * 不广播，26s 扫描预算内必然扫不到（T4 #11/#21 两次实证）。与 #11 的
          * waitForAdvertising 方法论对齐：拆链后先复核设备侧广播，等不到就返回
          * link_stale 交给页面提示用户检查系统蓝牙。 */
+        checkSession();
         const adv = await ble.waitForAdvertising(
           staleId || target.deviceId || '',
           staleName || target.name || '',
@@ -191,6 +198,7 @@ async function ensureLink(ble, protocol, opts) {
           step('第一次扫描未发现，退避后复扫');
           await new Promise((r) => setTimeout(r, SCAN_SETTLE_MS));
         }
+        checkSession();
         try {
           found = await ble.findDevice({
             deviceId: target.deviceId,
@@ -245,22 +253,31 @@ async function ensureLink(ble, protocol, opts) {
     /* 2) 连接 + 发现特征 + 订阅：整体失败时拆线退避重试一轮。
      * Android 上「连上后立刻 discover 拿到空缓存 / subscribe 报 10006」很常见，
      * 表现为第一次连不上、再点一次就好——与其让用户手动重试，这里自动补一轮。 */
-    out.stage = 'connect';
     let linkErr = null;
     for (let attempt = 0; attempt < 2; attempt++) {
+      out.stage = 'connect';
       try {
-        if (!ble.connected) await ble.connect(dev.deviceId, dev.name);
+        checkSession();
+        if (!ble.connected) {
+          if (await ble.connect(dev.deviceId, dev.name) === false) {
+            out.error = '已有其他连接任务，请重新确认设备';
+            return finish();
+          }
+          session = ble.sessionId;
+        }
         out.linked = true;
         out.deviceId = ble.deviceId;
         out.deviceName = ble.deviceName;
 
         out.stage = 'discover';
         const info = await ble.discover();
+        checkSession();
         out.total = info.total;
 
         /* 订阅：先 CMD TX 再 DATA TX（协议要求先订阅后发命令） */
         out.stage = 'subscribe';
         await ble.subscribe('CMD_TX');
+        checkSession();
         out.subscribed = ['CMD_TX'];
         if (info.chars.DATA_TX) {
           try {
@@ -273,6 +290,9 @@ async function ensureLink(ble, protocol, opts) {
         linkErr = null;
         break;
       } catch (e) {
+        // 连接失败也可能已分配本次会话号，仍允许对同一目标执行既有退避。
+        if (e.attemptSession === ble.sessionId) session = ble.sessionId;
+        checkSession();
         linkErr = e;
         out.linked = false;
         try {
@@ -288,6 +308,7 @@ async function ensureLink(ble, protocol, opts) {
     }
     if (linkErr) throw linkErr;
 
+    checkSession();
     /* 4) device.info 不需要 token，先确认链路真的能收发 */
     out.stage = 'device.info';
     try {
@@ -299,6 +320,7 @@ async function ensureLink(ble, protocol, opts) {
     /* B · 身份锁：连上 ≠ 连对。device.info 的 device_id 是唯一权威字段
        （广播名由请求方带进来，MAC 尾号与 id 不同源）。不一致立刻断链，
        不允许在陌生设备上继续登录/取证——无人确认的自动化路径尤其如此。 */
+    checkSession();
     const idc = compareIdentity(target, out.device);
     out.identity = idc;
     if (!idc.ok) {
@@ -329,9 +351,11 @@ async function ensureLink(ble, protocol, opts) {
       }
       step('登录设备');
       try {
-        const data = await loginWithRetry(() =>
-          protocol.login(o.username, o.password === undefined ? '' : o.password)
-        );
+        const data = await loginWithRetry(() => {
+          checkSession();
+          return protocol.login(o.username, o.password === undefined ? '' : o.password);
+        });
+        checkSession();
         out.loggedIn = true;
         out.ttl = (data && data.expires_in) || 600;
       } catch (e) {
@@ -352,7 +376,7 @@ async function ensureLink(ble, protocol, opts) {
     const d = describe(err);
     out.code = (err && err.code) || '';
     out.error = d.text + (d.hint ? '（' + d.hint + '）' : '');
-    if (!out.linked) {
+    if (!out.linked && session === ble.sessionId) {
       try {
         await ble.disconnect();
       } catch (e) {

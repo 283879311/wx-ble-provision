@@ -131,6 +131,7 @@ async function testUartRuntimePure() {
   process.stdout.write('\n[3] UART 运行态显示\n');
   const saved = { uart_baudrate: 115200, uart_data_bits: 8, uart_stop_bits: 1, uart_parity_mode: 'none', uart_rx_gpio: 18, uart_tx_gpio: 17 };
   const rt = { runtime_available: true, driver_installed: true,
+    baudrate: 115200, data_bits: 8, stop_bits: 1, parity: 0, last_apply_error: '',
     active: { baudrate: 115201, data_bits: 8, stop_bits: 1, parity: 0, frame: '8N1' },
     rx_sequence: 47, tx_sequence: 12, last_bytes_sent: 5, last_send_at_ms: 1234,
     last_tx_encoding: 'hex', last_tx_preview: 'A\\x00' };
@@ -142,6 +143,9 @@ async function testUartRuntimePure() {
   check('显示 RX/TX 序号与最近发送', map['RX 序号'] === '47' && map['TX 序号'] === '12' && /5 B/.test(map['最近发送']) && /A\\x00/.test(map['最近发送']), map);
   const bad = uartRuntime.buildRuntimeRows(saved, Object.assign({}, rt, { active: { baudrate: 9600, data_bits: 8, stop_bits: 1, parity: 2, frame: '8E1' } }), null);
   check('驱动校验不一致标红', bad.filter(function (r) { return r.k === '驱动实际参数'; })[0].tone === 'err', bad);
+  check('驱动正常也需校验运行态顶层保存参数', /保存参数/.test(uartRuntime.runtimeIssue(saved, { ...rt, baudrate: 9600 })));
+  check('驱动最近应用失败不可标为一致', /uart_busy/.test(uartRuntime.runtimeIssue(saved, { ...rt, last_apply_error: 'uart_busy' })));
+  check('驱动未安装不可标为一致', !!uartRuntime.runtimeIssue(saved, { ...rt, driver_installed: false }));
   const errRows = uartRuntime.buildRuntimeRows(saved, null, { code: 'timeout', text: '超时' });
   check('运行态读取失败仍显示错误行', errRows.some(function (r) { return r.tone === 'err' && /超时/.test(r.v); }), errRows);
 }
@@ -211,6 +215,7 @@ async function testRoutesPage() {
   // BLE 5 -> 4 来自远端，页面只关闭 MQTT。不能把 UART 位恢复为 1。
   toggle('ble', 'mqtt', false);
   currentSaved.data_route_ble = currentEffective.data_route_ble = 4;
+  exclusive = true;
   currentSaved.data_route_uart1 = currentEffective.data_route_uart1 = 6;
   await page.onSave();
   assert.deepStrictEqual(calls.set[1], { data_route_ble: 0 });
@@ -218,6 +223,7 @@ async function testRoutesPage() {
     page.data.savedText === 'UART1=6 / BLE=0 / MQTT=3');
   toggle('ble', 'uart1', true);
   currentSaved.data_route_ble = currentEffective.data_route_ble = 1;
+  exclusive = false;
   await page.onSave();
   check('远端已达到目标时不重复写入', calls.set.length === 2 && page.data.traceKind === 'ok');
   currentEffective.data_route_uart1 = 0;
@@ -230,12 +236,22 @@ async function testRoutesPage() {
   await page.onSave();
   check('保存前读取不完整不写入', calls.set.length === 3 && !page.data.loaded && !page.data.saving);
   fakeProtocol.configGet = initialGet;
+  // 固件按保存位图判独占。先故意返回错误的独占标志，再换成匹配的位图。
+  currentSaved.data_route_mqtt = 1;
+  currentSaved.data_route_ble = 0;
+  currentEffective = Object.assign({}, currentSaved);
+  await page.onQuery();
+  check('独占标志异常必须报错', page.data.traceKind === 'err' && /独占/.test(page.data.trace));
+  exclusive = true;
+  loopback = true;
+  await page.onQuery();
+  check('回环开启时仅接受 1/2/4', page.data.traceKind === 'err' && /1\/2\/4/.test(page.data.trace));
   // 回环状态显示
   loopback = true; currentEffective = { data_route_uart1: 1, data_route_ble: 2, data_route_mqtt: 4 }; exclusive = true;
   await page.onQuery();
   check('显示回环、MQTT 独占与保存/生效不一致', page.data.loopback === true && page.data.mqttExclusive === true && page.data.mismatch === true &&
     page.data.effectiveText === 'UART1=1 / BLE=2 / MQTT=4', page.data);
-  toggle('mqtt', 'uart1', true);
+  toggle('mqtt', 'ble', true);
   await page.onSave();
   check('回环期间保存只提示待恢复', page.data.traceKind === 'warn' && page.data.loopback &&
     currentSaved.data_route_mqtt === 3 && currentEffective.data_route_mqtt === 4);
@@ -356,6 +372,7 @@ async function testUartPage() {
   await page.onSave();
   check('无重启驱动仍为旧波特率时失败', page.data.traceKind === 'err' && !page.data.loaded &&
     /不一致/.test(page.data.trace));
+  runtime.baudrate = 19200;
   runtime.active.baudrate = 19201;
   async function resetForm() {
     cfg.uart.uart_baudrate = 9600;
@@ -417,8 +434,8 @@ async function testCleanup() {
     ['netcfg', 'mqttcfg', 'blecfg', 'uartcfg', 'routes']).map(route).sort());
   check('三导航八页面注册完整', app.pages.every(page =>
     ['.js', '.wxml', '.json'].every(ext => fs.existsSync(path.join(ROOT, page + ext)))));
-  const track = ['_verify/contract-selftest.js', '_verify/basic-selftest.js'];
-  check('保留两份跟踪的维护测试入口', track.every(function (f) { return fs.existsSync(path.join(ROOT, f)); }), track);
+  const track = ['_verify/contract-selftest.js', '_verify/basic-selftest.js', '_verify/ble-session-selftest.js'];
+  check('保留三份维护测试入口', track.every(function (f) { return fs.existsSync(path.join(ROOT, f)); }), track);
 }
 
 async function main() {

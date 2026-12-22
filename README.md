@@ -28,6 +28,7 @@ utils/
   link.js       一键拉起链路：扫描 → 连接 → 发现 → 订阅 → 登录
   provision.js  配网状态机
   netdiag.js    网络诊断：运行态 SSID 判读、证据导出、profile 清理
+  loopback.js   DATA 自测前读取回环状态，同一连接内恢复并确认
   data_routes.js 三通道六方向位图换算与部分 patch（保留未编辑位）
   uart_runtime.js UART 保存参数 / 驱动实际参数 / 收发序号 / 最近发送显示
   pframe.js     PST v1 帧协议：编解码 + LCG + CRC16 + 流解析（协议冻结层）
@@ -41,6 +42,7 @@ tools/uart_bridge.py                         电脑侧回显/监听/灌流桥（
 tools/gen_vectors.py                         生成跨语言帧测试向量与灌流样本
 _verify/contract-selftest.js                 协议契约镜像与派生数据自检
 _verify/basic-selftest.js                    PC-02/03 路由、UART 运行态与重启回读基础自测
+_verify/ble-session-selftest.js              PC-07 BLE 会话、页面切换与 DATA 回环自检
 ```
 
 ## 运行
@@ -168,18 +170,27 @@ last_disconnect=none（正常（当前无断开原因））
 - WPA2-企业 / WPA3 是否可用取决于设备侧支持，列表只做「需设备支持」提示。
 - UART 与静态 IP 改参按 `restart_required` 等待重启并自动重连回读；当前固件已删除 v0 协议入口，客户端不再提供 v0 降级/预置。工具进入维护模式，不新增 MQTT/TB 客户端直连、实时统计图表、数据导出/历史、高并发压测页面或界面重构。
 
+## PC-07 维护范围
+
+- **设备页**离开时停止心跳和自动重试。返回时重新核对连接与命令订阅。已失效的扫描、弹窗和 RSSI 回调不能接管后续会话。写入分片和等待节流的命令在换链后中止。
+- **调试页**进行 DATA 回环自测前先查询原开关。原本已开启时保持开启。原本关闭时临时开启，测试失败或离页后也在原连接中尝试恢复。字节比对与状态回读均通过才显示 PASS。断链后不向新连接补发恢复命令，请重新查询路由。
+- **路由页**回环关闭时核对保存值与生效值，开启时核对生效位图为 `1/2/4`。MQTT 独占要求保存位图中 MQTT 指向 UART1 且 BLE 不指向 UART1。
+- **UART 页**核对配置保存值、`uart.runtime` 顶层保存值和驱动实际值。仅驱动波特率允许约 2% 分频偏差。驱动不可用或存在应用错误时显示异常。
+- 继续使用三个导航和八个页面。旧 T4、网关验收页及批量测试运行器不重新引入。PC-07 的 Node 模拟检查不覆盖微信真机交互、蓝牙系统回调时序或 ESP32 实测。
+
 ## 回归测试（Node，无需真机）
 
-本仓保留两份维护中的 Node 自检入口（不连接设备、不修改源码）：
+使用 Node.js 22 在仓库根目录执行以下离线检查。三项检查均不连接设备。
 
 ```bash
 node _verify/contract-selftest.js   # contract/v1 镜像、data.js 派生、配网终态/cleanup_state 契约
 node _verify/basic-selftest.js      # 路由位图/页面流程、UART 运行态、v1 协议封装与重启回读
+node --test _verify/ble-session-selftest.js  # 会话切换、扫描归属与回环恢复
 ```
 
 说明：
 
-- `contract/v1` 仍是固件仓镜像；改契约先在固件仓完成并同步，再运行 `node tools/gen_contract_data.js` 和两份自检。
+- `contract/v1` 仍是固件仓镜像；改契约先在固件仓完成并同步，再运行 `node tools/gen_contract_data.js` 和上述三项自检。
 - 旧的外部 `../_verify/` 脚本不属于当前仓库提交，也不再作为维护入口；历史测试材料/证据继续保留，但其中旧的 v0 假设不再适用。
 - 旧版 T3–T6、验收中心和压测页已移除。历史 [压测方案](STRESS-PLAN.md)、串口桥、帧协议和并发 401 取证模块留在仓库供追溯，不打入小程序包。
 
