@@ -110,11 +110,13 @@ function strongest(devices, excludeDeviceId) {
 
 /**
  * @param {object} ble BleManager 单例（session 导出）
- * @param {object} [opts] { log(kind,text), windowMs, cooldownMs, _collect, _readTarget }
+ * @param {object} [opts] { log(kind,text), windowMs, cooldownMs, active, _collect, _readTarget }
  * @returns {Promise<{ok?:boolean, skipped?:boolean, via?:string, device?:object, reason?:string, devices?:number}>}
  */
 async function attemptAutoConnect(ble, opts) {
   const o = opts || {};
+  const active = o.active || function () { return true; };
+  const cancelled = { skipped: true, reason: 'cancelled' };
   const log = o.log || function () {};
   const windowMs = o.windowMs || AUTO_CONNECT_SCAN_WINDOW_MS;
   /* 显式传 0 = 无冷却（自测需要连续多窗）；用 || 会把 0 吞成默认 15s */
@@ -140,20 +142,26 @@ async function attemptAutoConnect(ble, opts) {
       }
     }
 
+    if (!active()) return cancelled;
     let startedScan = false;
+    let scan;
     try {
-      await ble.startScan();
+      if (await ble.startScan(active) === false) return cancelled;
       startedScan = true;
+      scan = ble.stats && ble.stats.scanStarts;
     } catch (e) {
       if (!ble.scanning) return { ok: false, reason: 'scan' };
       /* 已在扫描（少见）：复用当前窗口 */
     }
 
+    if (!active()) return cancelled;
+    const ownsScan = () => !startedScan || !ble.stats || scan === ble.stats.scanStarts;
     let devices = [];
     try {
       devices = await collect(ble, windowMs);
     } finally {
-      if (startedScan) {
+      // 离页时设备页已停扫，旧窗口结束时不能再停掉其他页面的新扫描。
+      if (startedScan && active() && ownsScan()) {
         try {
           await ble.stopScan();
         } catch (e) {
@@ -161,6 +169,7 @@ async function attemptAutoConnect(ble, opts) {
         }
       }
     }
+    if (!active() || !ownsScan()) return cancelled;
     if (!devices.length) {
       // 窗口空 + 无记忆设备（首用）：没得连，维持 no_device
       const t0 = readT();
@@ -224,10 +233,12 @@ async function attemptAutoConnect(ble, opts) {
     if (hit) {
       log('sys', '自动连接：尝试上次设备「' + (hit.name || hit.deviceId) + '」（' + hit.rssi + 'dBm）');
       try {
-        await ble.connect(hit.deviceId, hit.name);
+        if (await ble.connect(hit.deviceId, hit.name, active) === false) return cancelled;
+        if (!active()) return cancelled;
         resetMissState();
         return { ok: true, via: 'last', device: hit, devices: devices.length };
       } catch (e) {
+        if (!active()) return cancelled;
         /* 2026-11-07：广播可见但连接连续失败（断电瞬间/系统扫描缓存）也是缺席证据，
          * 计入同一计数器——否则这就是用户看到的"一直重试连接断电设备、三次不弹窗"。 */
         targetMisses += 1;
@@ -263,10 +274,12 @@ async function attemptAutoConnect(ble, opts) {
     if (!best) return { ok: false, reason: 'no_candidate', devices: devices.length };
     log('sys', '自动连接：尝试信号最强设备「' + (best.name || best.deviceId) + '」（' + best.rssi + 'dBm）');
     try {
-      await ble.connect(best.deviceId, best.name);
+      if (await ble.connect(best.deviceId, best.name, active) === false) return cancelled;
+      if (!active()) return cancelled;
       resetMissState();
       return { ok: true, via: 'strongest', device: best, devices: devices.length };
     } catch (e) {
+      if (!active()) return cancelled;
       return { ok: false, reason: 'connect_failed', devices: devices.length };
     }
   } finally {

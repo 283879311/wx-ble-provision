@@ -33,7 +33,7 @@
       <text class="v mono">{{stats.dataFrames}} 帧</text>
     </view>
 
-    <button wx:if="{{!loggedIn}}" class="btn ghost block" bindtap="onRelogin">用内存凭据重新登录</button>
+    <button wx:if="{{!loggedIn}}" class="btn ghost block" bindtap="onRelogin" disabled="{{sending || testing}}">用内存凭据重新登录</button>
   </view>
 
   <!-- 原始命令 -->
@@ -61,25 +61,25 @@
       placeholder="输入 v1 命令 JSON（可先点上面的预设）"
     ></textarea>
 
-    <button class="btn primary block" bindtap="onSend" loading="{{sending}}" disabled="{{sending}}">发送</button>
+    <button class="btn primary block" bindtap="onSend" loading="{{sending}}" disabled="{{sending || testing}}">发送</button>
   </view>
 
   <!-- DATA 通道 -->
   <view class="card">
     <view class="title">DATA 通道回环</view>
     <view class="hint">
-      DATA 是原始字节管道：无帧头、序号、ACK、重传。GATT 写成功 ≠ 端到端送达。
+      测试会临时改变网关路由，请在业务空闲时执行。结束后核对原回环状态。手动开关会保留设置。
     </view>
 
     <view class="row wrap" style="margin-top: 16rpx;">
-      <button class="btn sm ghost" style="margin-right: 12rpx;" data-enabled="{{true}}" bindtap="onLoopback">开启回环</button>
-      <button class="btn sm ghost" data-enabled="{{false}}" bindtap="onLoopback">关闭回环</button>
+      <button class="btn sm ghost" style="margin-right: 12rpx;" data-enabled="{{true}}" bindtap="onLoopback" disabled="{{sending || testing}}">开启回环</button>
+      <button class="btn sm ghost" data-enabled="{{false}}" bindtap="onLoopback" disabled="{{sending || testing}}">关闭回环</button>
     </view>
 
     <view class="row wrap" style="margin-top: 16rpx;">
-      <button class="btn sm primary" style="margin-right: 12rpx;" data-size="20" bindtap="onDataTest">20B</button>
-      <button class="btn sm primary" style="margin-right: 12rpx;" data-size="200" bindtap="onDataTest">200B</button>
-      <button class="btn sm primary" data-size="600" bindtap="onDataTest">600B</button>
+      <button class="btn sm primary" style="margin-right: 12rpx;" data-size="20" bindtap="onDataTest" disabled="{{sending || testing}}">20B</button>
+      <button class="btn sm primary" style="margin-right: 12rpx;" data-size="200" bindtap="onDataTest" disabled="{{sending || testing}}">200B</button>
+      <button class="btn sm primary" data-size="600" bindtap="onDataTest" disabled="{{sending || testing}}">600B</button>
     </view>
 
     <view wx:if="{{dataResult}}" class="{{dataResultKind === 'err' ? 'err-box' : 'warn-box'}}" style="{{dataResultKind === 'ok' ? 'background:#e8f7ee;color:#0a7040;' : ''}}">

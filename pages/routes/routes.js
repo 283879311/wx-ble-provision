@@ -53,9 +53,9 @@ Page({
   _showRoutes(dp, message, result = '') {
     this._baseline = dp.saved;
     this._session = ble.sessionId;
-    const abnormal = dp.mismatch && !dp.loopback;
-    const suffix = dp.loopback ? '，回环结束后恢复保存的路由' :
-      abnormal ? '，保存值与生效值不一致，请检查设备' : '';
+    const abnormal = dp.issues.length > 0;
+    const suffix = abnormal ? '，' + dp.issues.join('，') :
+      dp.loopback ? '，回环结束后恢复保存的路由' : '';
     this.setData({
       loaded: true,
       rows: dr.rowsFromMasks(dp.saved),
@@ -64,6 +64,7 @@ Page({
       loopback: dp.loopback,
       mqttExclusive: dp.exclusive,
       mismatch: dp.mismatch,
+      inconsistent: abnormal,
       saveResult: result,
       trace: message + suffix,
       traceKind: abnormal ? 'err' : dp.loopback ? 'warn' : 'ok',
@@ -137,7 +138,7 @@ Page({
       const line = 'saved=true · applied=' + resp.applied +
         ' · restart_required=' + resp.restart_required +
         ' · changed=[' + ((resp.changed || built.changedFields).join('、') || '无') + ']';
-      this._showRoutes(loaded, loaded.loopback || loaded.mismatch ? '配置已保存' : '路由已保存并生效', line);
+      this._showRoutes(loaded, loaded.loopback || loaded.issues.length ? '配置已保存' : '路由已保存并生效', line);
     } catch (err) {
       const message = stage + '：' + describe(err).text;
       this.setData({ trace: message, traceKind: 'err', loaded: false });

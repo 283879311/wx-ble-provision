@@ -47,11 +47,18 @@ function buildUartPatch(base, form) {
   return patch;
 }
 
-function driverMatches(saved, rt) {
-  const a = rt && rt.active;
-  return !!(saved && a && rt.runtime_available === true && rt.driver_installed === true &&
-    a.data_bits === saved.uart_data_bits && a.stop_bits === saved.uart_stop_bits &&
-    a.parity === parityValue(saved.uart_parity_mode) && baudNear(a.baudrate, saved.uart_baudrate));
+function runtimeIssue(saved, rt) {
+  if (!saved || !rt || !rt.runtime_available) return 'UART 运行态不可用';
+  if (rt.last_apply_error) return 'UART 应用失败 ' + rt.last_apply_error;
+  const matchesFrame = value => value.data_bits === saved.uart_data_bits &&
+    value.stop_bits === saved.uart_stop_bits && value.parity === parityValue(saved.uart_parity_mode);
+  if (rt.baudrate !== saved.uart_baudrate || !matchesFrame(rt)) {
+    return 'uart.runtime 保存参数与查询值不一致，请重新查询';
+  }
+  if (rt.driver_installed !== true || !rt.active) return '驱动未就绪';
+  if (!matchesFrame(rt.active) || !Number.isInteger(rt.active.baudrate) ||
+      !baudNear(rt.active.baudrate, saved.uart_baudrate)) return '驱动实际参数与保存值不一致';
+  return '';
 }
 
 /** 时钟分频允许的波特率近似差（例如 115200 实读 115201） */
@@ -81,11 +88,11 @@ function buildRuntimeRows(u, rt, rtErr) {
   rows.push({ k: '驱动安装', v: rt.runtime_available ? (rt.driver_installed ? '已安装' : '未安装') : '-' });
   if (rt.active && typeof rt.active === 'object') {
     const a = rt.active;
-    const matches = driverMatches(saved, rt);
+    const issue = runtimeIssue(saved, rt);
     rows.push({
       k: '驱动实际参数',
-      v: frameText(a) + (matches ? '（与保存一致）' : '（与保存不一致或驱动未就绪）'),
-      tone: matches ? '' : 'err',
+      v: frameText(a) + (issue ? '（' + issue + '）' : '（与保存一致）'),
+      tone: issue ? 'err' : '',
     });
   } else {
     rows.push({ k: '驱动实际参数', v: 'active=null', tone: rt.runtime_available && rt.driver_installed ? 'warn' : '' });
@@ -104,4 +111,4 @@ function buildRuntimeRows(u, rt, rtErr) {
   return rows;
 }
 
-module.exports = { readSaved, buildUartPatch, driverMatches, PARITY, parityIndex, parityValue, frameText, baudNear, buildRuntimeRows };
+module.exports = { readSaved, buildUartPatch, runtimeIssue, PARITY, parityIndex, parityValue, frameText, baudNear, buildRuntimeRows };
