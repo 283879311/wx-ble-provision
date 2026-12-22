@@ -1,11 +1,7 @@
 /**
  * 一键把链路拉起来：扫描 → 连接 → 发现 → 订阅 → device.info → auth.login。
  *
- * 为什么要单独一层：T4 的多数验收项都要求「已连接且已登录」，
- * 而第 1 项又必须在断开状态取证。现场常见的死局是：
- * 断开后验收页直接拦住不让跑，只能退回设备页手动扫、手动连、手动输密码。
- * 这里把「断开 → 自动恢复」做成一个可复用动作，页面只管调用与展示。
- *
+ * 配置页在设备重启断链后通过此流程恢复会话。
  * 不修改任何业务状态：只建链路、只登录，不发配网/配置类命令。
  * 纯逻辑（不直接调 wx），可在 Node 下用桩回归。
  */
@@ -159,8 +155,7 @@ async function ensureLink(ble, protocol, opts) {
          * （ble.js 同款注释），Android 连接缓存能把 ACL 留住——设备 conn=1 依规
          * 不广播，26s 扫描预算内必然扫不到（T4 #11/#21 两次实证）。与 #11 的
          * waitForAdvertising 方法论对齐：拆链后先复核设备侧广播，等不到就返回
-         * link_stale 交给调用方（验收路径先试 resetAdapter；产品路径提示一键
-         * 「重启蓝牙恢复广播」按钮），不再把 26s 烧在注定扫不到的窗口上。 */
+         * link_stale 交给页面提示用户检查系统蓝牙。 */
         const adv = await ble.waitForAdvertising(
           staleId || target.deviceId || '',
           staleName || target.name || '',
@@ -172,8 +167,7 @@ async function ensureLink(ble, protocol, opts) {
           out.scan = { outcome: 'link_stale', attempts: 0, ms: adv.ms };
           out.error =
             '旧链路拆掉后 ' + (adv.ms / 1000).toFixed(1) + 's 内未见设备重新广播：' +
-            '手机栈半开（设备仍 conn=1，依规不广播），继续扫描也扫不到。' +
-            '点「重启蓝牙恢复广播」按钮一键恢复（等价关开系统蓝牙），恢复后重试。';
+            '请确认设备已恢复广播，必要时在手机系统中重新打开蓝牙，再从设备页连接。';
           return finish();
         }
       }
@@ -222,12 +216,7 @@ async function ensureLink(ble, protocol, opts) {
             : '扫描 ' + Math.round(scanMs / 1000) + 's') +
           ' 没发现 NUS 设备：' +
           '确认设备已上电且没有被其它手机连着；Android 还需开启系统定位并授予微信定位权限。' +
-          '单次扫描失败不直接判定为固件缺陷；持续 30s 以上仍扫不到时，优先排查「订阅态僵尸链路」' +
-          '（2026-11-09 T4 #4 实证：请求超时后手机栈不拆链，设备 conn=1 依规不广播，' +
-          '固件看门狗又被订阅豁免挡住——特征=设备侧串口 conn=1 且 rx_age_ms>90000，' +
-          '此模式下 adv_retry_count 恒 0，不能用它佐证看门狗健康）；' +
-          '恢复：点上方「重启蓝牙恢复广播」按钮一键恢复（等价手机关蓝牙再开/强制停止微信）' +
-          '→ 链路层断开，设备约 1s 内恢复广播';
+          '若长时间未发现设备，请检查设备广播和手机蓝牙状态，再从设备页重试。';
         return finish();
       }
       out.scan = { outcome: 'ok', attempts: attempts.length, ms: Date.now() - started };
@@ -278,7 +267,7 @@ async function ensureLink(ble, protocol, opts) {
             await ble.subscribe('DATA_TX');
             out.subscribed.push('DATA_TX');
           } catch (e) {
-            /* DATA 通道订阅失败不影响命令通道，验收页会单独判定 */
+            /* DATA 通道订阅失败不影响命令通道，收发页会单独检查订阅 */
           }
         }
         linkErr = null;

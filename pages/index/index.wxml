@@ -135,7 +135,6 @@
       <view class="divider"></view>
       <view class="hint">token 是连接级的：断开后设备立即作废，重连必须重新登录</view>
       <button class="btn primary block" bindtap="onGoProvision">进入配置中心</button>
-      <button class="btn ghost block" bindtap="onGoAccept">进入验收</button>
     </block>
 
     <view wx:if="{{errText}}" class="err-box">

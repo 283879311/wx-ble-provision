@@ -28,7 +28,7 @@ Page({
     const ready = !!ble.connected;
     const loggedIn = ready && protocol.loggedIn;
     this.setData({ ready: ready, loggedIn: loggedIn });
-    if (ready && loggedIn && !this._loaded && !this.data.loading) this.onQuery();
+    if (ready && loggedIn && (!this.data.loaded || this._session !== ble.sessionId) && !this.data.loading) this.onQuery();
   },
 
   log(kind, text) {
@@ -43,49 +43,52 @@ Page({
     wx.switchTab({ url: '/pages/index/index' });
   },
 
-  _applyDatapipe(dp) {
-    if (!dp || !dp.saved || !dp.effective) throw new Error('config.get 返回缺少 datapipe 域');
-    const saved = dr.normalizeMasks(dp.saved);
-    const effective = dr.normalizeMasks(dp.effective);
-    this._baseline = saved;
-    this._loaded = true;
+  async _readRoutes() {
+    const session = ble.sessionId;
+    const cfg = await protocol.configGet(['datapipe']);
+    if (!ble.connected || session !== ble.sessionId) throw new Error('连接已变化，请重新读取路由');
+    return dr.readDatapipe(cfg);
+  },
+
+  _showRoutes(dp, message, result = '') {
+    this._baseline = dp.saved;
+    this._session = ble.sessionId;
+    const abnormal = dp.mismatch && !dp.loopback;
+    const suffix = dp.loopback ? '，回环结束后恢复保存的路由' :
+      abnormal ? '，保存值与生效值不一致，请检查设备' : '';
     this.setData({
       loaded: true,
-      rows: dr.rowsFromMasks(saved),
-      savedText: dr.formatMasks(saved),
-      effectiveText: dr.formatMasks(effective),
-      loopback: !!dp.loopback,
-      mqttExclusive: !!dp.mqtt_exclusive,
-      mismatch: dr.formatMasks(saved) !== dr.formatMasks(effective),
+      rows: dr.rowsFromMasks(dp.saved),
+      savedText: dr.formatMasks(dp.saved),
+      effectiveText: dr.formatMasks(dp.effective),
+      loopback: dp.loopback,
+      mqttExclusive: dp.exclusive,
+      mismatch: dp.mismatch,
+      saveResult: result,
+      trace: message + suffix,
+      traceKind: abnormal ? 'err' : dp.loopback ? 'warn' : 'ok',
     });
-    return { saved: saved, effective: effective, raw: dp };
+    this.log(abnormal ? 'err' : 'sys', this.data.trace + ' saved=' + this.data.savedText +
+      ' effective=' + this.data.effectiveText);
   },
 
   async onQuery() {
     if (this.data.loading || this.data.saving || busy.isBusy()) return;
-    this.setData({ loading: true, saveResult: '' });
+    this.setData({ loading: true, loaded: false, saveResult: '' });
     try {
-      const cfg = await protocol.configGet(['datapipe']);
-      const dp = cfg && cfg.datapipe;
-      this._applyDatapipe(dp);
-      this.setData({
-        loading: false,
-        trace: '已读取设备当前路由配置' + (dp.loopback ? '（回环开启，生效位图按回环运行）' : ''),
-        traceKind: 'ok',
-      });
-      this.log('sys', 'config.get(datapipe)：saved=' + dr.formatMasks(dp.saved) +
-        ' effective=' + dr.formatMasks(dp.effective) + ' loopback=' + !!dp.loopback +
-        ' mqtt_exclusive=' + !!dp.mqtt_exclusive);
+      this._showRoutes(await this._readRoutes(), '已读取设备当前路由');
     } catch (err) {
       const d = describe(err);
-      this.setData({ loading: false, trace: '查询失败：' + d.text, traceKind: 'err' });
-      this.log('err', 'config.get(datapipe) 失败 [' + d.code + '] ' + d.text);
+      this.setData({ trace: '查询失败：' + d.text, traceKind: 'err' });
+      this.log('err', this.data.trace);
       wx.showToast({ title: d.text, icon: 'none' });
+    } finally {
+      this.setData({ loading: false });
     }
   },
 
   onToggle(e) {
-    if (this.data.saving || this.data.loading || !this._baseline) return;
+    if (this.data.saving || this.data.loading || !this.data.loaded) return;
     const source = e.currentTarget.dataset.source;
     const dest = e.currentTarget.dataset.dest;
     const on = !!e.detail.value;
@@ -99,44 +102,49 @@ Page({
 
   async onSave() {
     if (this.data.saving || this.data.loading || busy.isBusy()) return;
-    if (!this._baseline) {
+    if (!this.data.loaded || !this._baseline || !ble.connected || this._session !== ble.sessionId) {
       wx.showToast({ title: '请先读取当前路由配置', icon: 'none' });
       return;
     }
-    const built = dr.buildPatch(this._baseline, this.data.rows);
-    if (!built.changedFields.length) {
+    const rows = this.data.rows;
+    const base = this._baseline;
+    if (!dr.buildPatch(base, rows).changedFields.length) {
       wx.showToast({ title: '没有要保存的修改', icon: 'none' });
       return;
     }
     this.setData({ saving: true, saveResult: '' });
-    this.log('sys', 'config.set(datapipe)：' + built.changedFields.join('、'));
+    let stage = '保存前读取失败，未写入';
     try {
-      const resp = await protocol.configSet(built.patch);
-      if (!resp || resp.saved === false) throw new Error('设备未确认保存成功');
-      const cfg = await protocol.configGet(['datapipe']);
-      const loaded = this._applyDatapipe(cfg && cfg.datapipe);
-      for (const key of ['uart1', 'ble', 'mqtt']) {
-        if (loaded.saved[key] !== built.expected[key]) {
-          throw new Error('回读不一致：' + key + ' 保存值 ' + loaded.saved[key] + '，期望 ' + built.expected[key]);
-        }
+      const current = await this._readRoutes();
+      const built = dr.buildPatch(base, rows, current.saved);
+      if (!built.changedFields.length) {
+        this._showRoutes(current, '设备已是所选配置，无需写入');
+        return;
       }
-      const changed = resp && resp.changed ? resp.changed.join('、') : built.changedFields.join('、');
-      const line = 'saved=' + (resp && resp.saved ? 'true' : 'false') +
-        ' · applied=' + (resp && resp.applied ? 'true' : 'false') +
-        ' · restart_required=' + (resp && resp.restart_required ? 'true' : 'false') +
-        ' · changed=[' + (changed || '无') + ']';
-      this.setData({
-        saving: false,
-        saveResult: line,
-        trace: '保存成功并已回读' + (this.data.loopback ? '；回环开启，退出回环后恢复保存路由' : ''),
-        traceKind: 'ok',
-      });
-      this.log('sys', 'config.set(datapipe) 完成并回读：' + dr.formatMasks(loaded.saved));
+      stage = '写入未确认，请刷新核对';
+      this.log('sys', 'config.set(datapipe)：' + built.changedFields.join('、'));
+      const resp = await protocol.configSet(built.patch);
+      if (!resp || resp.saved !== true) throw new Error('设备未确认保存成功');
+      stage = '设备已保存，回读未确认';
+      const loaded = await this._readRoutes();
+      // 回读只核验用户编辑过的位，其他来源可能同时由 MQTT 更新。
+      const conflict = dr.SOURCES.find(({ key }) =>
+        ((loaded.saved[key] ^ built.expected[key]) & built.edits[key]) !== 0);
+      if (conflict) {
+        this._showRoutes(loaded, '已读取设备最新路由');
+        throw new Error(conflict.label + ' 的目标与本次选择不一致');
+      }
+      const line = 'saved=true · applied=' + resp.applied +
+        ' · restart_required=' + resp.restart_required +
+        ' · changed=[' + ((resp.changed || built.changedFields).join('、') || '无') + ']';
+      this._showRoutes(loaded, loaded.loopback || loaded.mismatch ? '配置已保存' : '路由已保存并生效', line);
     } catch (err) {
-      const d = describe(err);
-      this.setData({ saving: false, trace: '保存失败：' + d.text, traceKind: 'err' });
-      this.log('err', 'config.set(datapipe) 失败 [' + d.code + '] ' + d.text + (d.hint ? ' · ' + d.hint : ''));
-      wx.showModal({ title: '路由配置失败', content: d.text + (d.hint ? '\n\n' + d.hint : ''), showCancel: false });
+      const message = stage + '：' + describe(err).text;
+      this.setData({ trace: message, traceKind: 'err', loaded: false });
+      this.log('err', message);
+      wx.showModal({ title: '请检查路由配置', content: message, showCancel: false });
+    } finally {
+      this.setData({ saving: false });
     }
   },
 });

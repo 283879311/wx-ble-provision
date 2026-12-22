@@ -1,6 +1,6 @@
 # contract/v1 —— 协议契约镜像（客户端仓）
 
-单一事实源在硬件侧仓 `contract/v1/`，本目录按固件契约同步，供小程序代码与 Node 自测消费。`states.json` 本轮按固件 P1 审查分支同步；`commands.json` 的 wire envelope 与共享命令定义以固件契约为准，同时保留固件 `cmd.c` 已实现但固件契约尚漏登记的 `io.get/io.set` 定义。该两项属于已知源契约文档缺口，不代表客户端自行扩展设备协议。
+固件仓的 `contract/v1/` 是协议唯一来源。客户端镜像与该基线一致，包含 `io.get/io.set` 定义。
 
 | 项 | 值 |
 | --- | --- |
@@ -26,12 +26,9 @@
 - 新增覆盖：`uart.runtime`、`uart.send`、`config.get` 的 `datapipe/uart` 域说明与 `config.set` 的 UART/路由字段及事务字段（`saved/applied/restart_required`）、`network.status` 的 `mode/ip_conflict`、`guard_rejected` 的 MQTT 独占说明等。
 - 客户端已补齐 `protocol.uartRuntime()` / `protocol.uartSend()` 封装与错误提示；旧的 v0 降级路径已删除。
 
-## 客户端已消费的点（Phase 2）
+## 当前使用范围
 
-1. `terminal_states`（含 expired）→ `bmirror.js OP_TERMINAL`、`acceptance.js waitOpTerminal`；
-2. `busy/wifi_config_offline/rate_limited` 的 class 与 retry_after_ms → `acceptance.js` 瞬态重试；
-3. `wifi.scan_throttle_s=3` 残余冷却（自扫描结束起算，客户端记 scanDoneAt）→ `checkScanRepeat`；
-4. `got_ip_semantics` → provision 成功判据与 #13 核验统一为 `internet_verified && mqtt_connected`。
+配置页读取网络、MQTT、UART 和路由数据。调试页保留 v1 命令。旧验收运行器已移除，协议镜像和配网状态机继续由两份 [Node 自检](../README.md) 覆盖。
 
 ## P1 cleanup_state 同步（2026-11-23，历史记录）
 

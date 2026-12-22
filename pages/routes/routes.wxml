@@ -17,7 +17,7 @@
       <view class="row between">
         <view>
           <view class="title">数据路由</view>
-          <view class="hint">六方向开关按来源设置目的位；只修改有变化的字段，其他位图位保持原值</view>
+          <view class="hint">六方向开关按来源设置目的位；保存前读取最新配置，只合并改动的方向</view>
         </view>
         <button class="btn sm act primary" bindtap="onQuery" loading="{{loading}}" disabled="{{loading || saving}}">{{loading ? '读取中' : '刷新'}}</button>
       </view>
@@ -52,13 +52,13 @@
       <view class="kv"><text class="k">回环（loopback）</text><text class="v mono">{{loopback ? '开启' : '关闭'}}</text></view>
       <view class="kv"><text class="k">MQTT 独占</text><text class="v mono">{{mqttExclusive ? '是' : '否'}}</text></view>
 
-      <view wx:if="{{mismatch}}" class="warn-box" style="margin-top: 12rpx;">保存位图与生效位图不一致：回环开启时按各端口自回环运行，退出回环后恢复保存位图。</view>
+      <view wx:if="{{loopback}}" class="warn-box" style="margin-top: 12rpx;">回环开启，各端口自回环运行。退出后恢复保存的路由。</view>
       <view wx:if="{{mqttExclusive}}" class="hint" style="margin-top: 8rpx;">MQTT 独占 UART1 已开启（MQTT→UART1 开、BLE→UART1 关）；此时 BLE uart.send 会被设备拒绝，串口接收来自 MQTT 的数据。</view>
       <view class="hint" style="margin-top: 8rpx;">切换路由会使受影响来源的旧排队数据失效；请尽量在工业帧边界操作。数据通道为 best-effort，无 ACK/重传。</view>
 
       <button class="btn primary block" style="margin-top: 20rpx;" bindtap="onSave" loading="{{saving}}" disabled="{{saving || loading || !loaded}}">{{saving ? '保存中' : '保存路由配置'}}</button>
-      <view wx:if="{{saveResult}}" class="ok-box mono" style="margin-top: 12rpx; white-space: pre-wrap;">{{saveResult}}</view>
-      <view class="uart-status {{traceKind}}" style="margin-top:12rpx;font-size:24rpx;">{{trace}}</view>
+      <view wx:if="{{saveResult}}" class="{{traceKind === 'ok' ? 'ok-box' : (traceKind === 'warn' ? 'warn-box' : 'err-box')}} mono" style="margin-top: 12rpx; white-space: pre-wrap;">{{saveResult}}</view>
+      <view class="tone-{{traceKind}}" style="margin-top:12rpx;font-size:24rpx;">{{trace}}</view>
     </view>
 
     <view class="card">

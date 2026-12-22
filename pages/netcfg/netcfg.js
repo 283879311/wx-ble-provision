@@ -169,14 +169,14 @@ Page({
     if (v.others.length) {
       rows.push({
         k: '回退候选',
-        v: v.others.join('、') + '（非正式 profile，T4 救援前需删除）',
+        v: v.others.join('、') + '（备用网络，设备可能自动回退）',
         tone: 'warn',
       });
     }
     if (v.residue.length) {
       rows.push({
         k: '测试残留',
-        v: v.residue.join('、') + '（T4 压测遗留，同样会触发回退）',
+        v: v.residue.join('、') + '（测试残留，可能触发回退）',
         tone: 'warn',
       });
     }
@@ -442,7 +442,7 @@ Page({
 
   /* 链路级失败码：设备重启后旧 GATT 句柄全失效，写/读都会落在这里。
    * characteristic_missing 不是「设备缺特征」，是本机句柄过期——重新发现服务即可。
-   * 定义收敛到 errors.LINK_ERROR_CODES，验收页与本页共用一套，避免两处漂移。 */
+   * 定义收敛到 errors.LINK_ERROR_CODES。 */
   _linkErrCodes: LINK_ERROR_CODES,
 
   /* 自动重连一次：断开残留链路 → 扫描 → 连接 → 发现 → 订阅 → 重登。
@@ -643,7 +643,7 @@ Page({
     if (!this.data.ready) return;
     const names = this.data.profiles || [];
     wx.showActionSheet({
-      itemList: ['查看 profile 列表', '清理非正式 profile（T4 救援前置）'],
+      itemList: ['查看 profile 列表', '清理非正式 profile'],
       success: (res) => {
         if (res.tapIndex === 0) {
           const formal = (this.data.verdict && this.data.verdict.formalSsid) || '';
@@ -676,7 +676,7 @@ Page({
       title: '删除其它 profile？',
       content:
         '将删除：' + v.others.join('、') + '\n只保留正式配置「' + keep + '」。\n\n' +
-        '这是 T4 无 IP 救援的前置条件：不删的话关掉正式 AP 后设备会自动回退，测不到真正的断网。' +
+        '清理后，正式网络不可用时设备将无法自动回退到这些网络。' +
         '删除后如需恢复，重新配网即可。',
       confirmText: '确认删除',
       confirmColor: '#d93025',

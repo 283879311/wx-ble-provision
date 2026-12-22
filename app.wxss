@@ -138,7 +138,7 @@ page {
   margin-top: 20rpx;
 }
 
-/* 卡片头部小按钮（内容宽度自适应，供验收页长标签按钮复用） */
+/* 卡片头部小按钮（内容宽度自适应） */
 .btn.sm {
   display: inline-block;
   font-size: 24rpx;
@@ -423,98 +423,6 @@ page {
 
 .warn-text {
   color: #b45309;
-}
-
-/* ---------- 验收页 ---------- */
-.summary {
-  display: flex;
-  margin-top: 20rpx;
-  background: #f7f8fa;
-  border-radius: 14rpx;
-  padding: 18rpx 0;
-}
-
-.sum-item {
-  flex: 1;
-  text-align: center;
-}
-
-.sum-num {
-  display: block;
-  font-size: 34rpx;
-  font-weight: 600;
-  line-height: 1.4;
-}
-
-.sum-num.pass {
-  color: #0a8f4d;
-}
-
-.sum-num.warn {
-  color: #b45309;
-}
-
-.sum-num.expected {
-  color: #b45309;
-}
-
-.sum-num.fail {
-  color: #d93b3b;
-}
-
-.sum-num.skip {
-  color: #a3a9b3;
-}
-
-.sum-lb {
-  font-size: 22rpx;
-  color: #8a8f99;
-}
-
-.idx {
-  width: 44rpx;
-  height: 44rpx;
-  border-radius: 50%;
-  background: #eef1f6;
-  color: #5b6371;
-  font-size: 24rpx;
-  text-align: center;
-  line-height: 44rpx;
-  margin-right: 16rpx;
-  flex: 0 0 44rpx;
-}
-
-.idx.ok {
-  background: #e8f7ee;
-  color: #0a8f4d;
-}
-
-.idx.err {
-  background: #fdecec;
-  color: #d93b3b;
-}
-
-.detail-box {
-  background: #f7f8fa;
-  color: #4b5563;
-  font-size: 23rpx;
-  line-height: 1.6;
-  padding: 16rpx 20rpx;
-  border-radius: 12rpx;
-  margin-top: 14rpx;
-  word-break: break-all;
-}
-
-.report {
-  background: #fafbfc;
-  border-radius: 12rpx;
-  padding: 20rpx;
-  margin-top: 16rpx;
-  font-size: 21rpx;
-  line-height: 1.7;
-  color: #4b5563;
-  white-space: pre-wrap;
-  word-break: break-all;
 }
 
 .ap-name {

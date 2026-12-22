@@ -205,11 +205,46 @@ async function testRoutesPage() {
     Object.keys(calls.set[0]).length === 1 && calls.set[0].data_route_mqtt === 3, calls.set);
   check('保存后回读更新显示与日志', currentSaved.data_route_mqtt === 3 && page.data.savedText === 'UART1=2 / BLE=5 / MQTT=3' &&
     /saved=true/.test(page.data.saveResult) && page.data.traceKind === 'ok', page.data.saveResult);
+  const toggle = (source, dest, value) => page.onToggle({
+    currentTarget: { dataset: { source, dest } }, detail: { value },
+  });
+  // BLE 5 -> 4 来自远端，页面只关闭 MQTT。不能把 UART 位恢复为 1。
+  toggle('ble', 'mqtt', false);
+  currentSaved.data_route_ble = currentEffective.data_route_ble = 4;
+  currentSaved.data_route_uart1 = currentEffective.data_route_uart1 = 6;
+  await page.onSave();
+  assert.deepStrictEqual(calls.set[1], { data_route_ble: 0 });
+  check('同来源并发改位与其他来源更新均保留', page.data.traceKind === 'ok' &&
+    page.data.savedText === 'UART1=6 / BLE=0 / MQTT=3');
+  toggle('ble', 'uart1', true);
+  currentSaved.data_route_ble = currentEffective.data_route_ble = 1;
+  await page.onSave();
+  check('远端已达到目标时不重复写入', calls.set.length === 2 && page.data.traceKind === 'ok');
+  currentEffective.data_route_uart1 = 0;
+  toggle('mqtt', 'uart1', false);
+  await page.onSave();
+  check('非回环生效值不一致必须报错', page.data.traceKind === 'err' && page.data.mismatch);
+  const initialGet = fakeProtocol.configGet;
+  toggle('mqtt', 'uart1', true);
+  fakeProtocol.configGet = async () => ({ datapipe: { saved: { data_route_uart1: 2 } } });
+  await page.onSave();
+  check('保存前读取不完整不写入', calls.set.length === 3 && !page.data.loaded && !page.data.saving);
+  fakeProtocol.configGet = initialGet;
   // 回环状态显示
   loopback = true; currentEffective = { data_route_uart1: 1, data_route_ble: 2, data_route_mqtt: 4 }; exclusive = true;
   await page.onQuery();
   check('显示回环、MQTT 独占与保存/生效不一致', page.data.loopback === true && page.data.mqttExclusive === true && page.data.mismatch === true &&
     page.data.effectiveText === 'UART1=1 / BLE=2 / MQTT=4', page.data);
+  toggle('mqtt', 'uart1', true);
+  await page.onSave();
+  check('回环期间保存只提示待恢复', page.data.traceKind === 'warn' && page.data.loopback &&
+    currentSaved.data_route_mqtt === 3 && currentEffective.data_route_mqtt === 4);
+  loopback = false;
+  currentEffective = Object.assign({}, currentSaved);
+  fakeProtocol.configSet = async () => ({ saved: true, applied: true });
+  toggle('ble', 'mqtt', true);
+  await page.onSave();
+  check('确认保存但目标位未写入必须报错', page.data.traceKind === 'err' && !page.data.loaded);
   check('页面已注册 app.json', JSON.parse(fs.readFileSync(path.join(ROOT, 'app.json'), 'utf8')).pages.indexOf('pages/routes/routes') >= 0);
 }
 
@@ -277,6 +312,17 @@ async function testUartPage() {
   });
   const page = makePage(def);
   page.setData({ ready: true, loggedIn: true });
+  const initialGet = fakeProtocol.configGet;
+  await page.onSave();
+  fakeProtocol.configGet = async () => { throw new Error('读取失败'); };
+  await page.onQuery();
+  await page.onSave();
+  check('UART 未查询或查询失败禁止写入', !page.data.loaded && calls.set.length === 0);
+  fakeProtocol.configGet = async () => ({ uart: { uart_baudrate: 9600 } });
+  await page.onQuery();
+  await page.onSave();
+  check('UART 缺少帧参数不能沿用页面默认值', !page.data.loaded && calls.set.length === 0);
+  fakeProtocol.configGet = initialGet;
   await page.onQuery();
   check('查询同时读取 uart 与 uart.runtime', page.data.rxGpio === 'GPIO18' && page.data.runtimeRows.length >= 6 &&
     page.data.runtimeRows.some(function (r) { return r.k === 'RX 序号' && r.v === '7'; }), page.data.runtimeRows);
@@ -290,6 +336,65 @@ async function testUartPage() {
     page.data.traceKind === 'ok', [page.data.saveResult, page.data.trace]);
   check('运行态显示更新为 9600 与驱动实际', page.data.runtimeRows.some(function (r) { return r.k === '保存参数' && /9600 8N1/.test(r.v); }) &&
     page.data.runtimeRows.some(function (r) { return r.k === '驱动实际参数' && /9601 8N1/.test(r.v) && /与保存一致/.test(r.v); }), page.data.runtimeRows);
+  page.setData({ baudIndex: 1 });
+  const querying = page.onQuery();
+  await page.onSave();
+  await querying;
+  check('UART 查询与保存互斥', calls.set.length === 1 && page.data.loaded);
+  page.setData({ isCustomBaud: true, customBaud: '9600.5' });
+  await page.onSave();
+  check('非整数波特率不会被截断写入', calls.set.length === 1);
+  const choose19200 = () => page.setData({ isCustomBaud: false, baudIndex: 1 });
+  const noReboot = { saved: true, applied: true, restart_required: false, effect: 'none' };
+  fakeProtocol.configSet = async () => noReboot;
+  choose19200();
+  await page.onSave();
+  check('无重启回读保存值不符禁止报成功', page.data.traceKind === 'err' && !page.data.loaded);
+  await page.onQuery();
+  fakeProtocol.configSet = async () => { cfg.uart.uart_baudrate = 19200; return noReboot; };
+  choose19200();
+  await page.onSave();
+  check('无重启驱动仍为旧波特率时失败', page.data.traceKind === 'err' && !page.data.loaded &&
+    /不一致/.test(page.data.trace));
+  runtime.active.baudrate = 19201;
+  async function resetForm() {
+    cfg.uart.uart_baudrate = 9600;
+    await page.onQuery();
+    choose19200();
+  }
+  await resetForm();
+  await page.onSave();
+  check('无重启保存值与驱动一致通过', page.data.traceKind === 'ok' && page.data.loaded && calls.link === 1);
+  await resetForm();
+  const initialRuntime = fakeProtocol.uartRuntime;
+  fakeProtocol.uartRuntime = async () => { throw new Error('运行态不可用'); };
+  await page.onSave();
+  check('运行态读取异常不报成功', page.data.traceKind === 'err' && !page.data.loaded && !page.data.saving);
+  fakeProtocol.uartRuntime = initialRuntime;
+  await resetForm();
+  fakeProtocol.configSet = async () => {
+    cfg.uart.uart_baudrate = 19200;
+    return { saved: true, applied: false, restart_required: true, effect: 'reboot' };
+  };
+  page._waitForDisconnect = async () => false;
+  let forced = false;
+  fakeBle.disconnect = async () => { forced = true; };
+  await page.onSave();
+  check('未观察到断链不强制重连，不宣称重启完成', !forced && calls.link === 1 && page.data.traceKind === 'err' &&
+    /重启状态未确认/.test(page.data.trace) && !page.data.loaded);
+  await resetForm();
+  page._waitForDisconnect = async () => { fakeBle.connected = false; return true; };
+  const linkPage = makePage(loadPage('pages/uartcfg/uartcfg.js', {
+    '../../utils/session': { ble: fakeBle, protocol: fakeProtocol },
+    '../../utils/link': { async ensureLink() { return { ok: false, stage: 'scan' }; } },
+  }));
+  linkPage._waitForDisconnect = page._waitForDisconnect;
+  await linkPage.onQuery();
+  linkPage.setData({ baudIndex: 1 });
+  await linkPage.onSave();
+  check('重连失败不宣称重启成功，释放保存状态', /重启状态未确认/.test(linkPage.data.trace) &&
+    !linkPage.data.saving && !linkPage.data.loaded && !linkPage.data.ready);
+
 }
 
 async function testCleanup() {
@@ -304,6 +409,14 @@ async function testCleanup() {
   check('console 不再包含静态 IP/v0 预置', consoleSrc.indexOf('method') < 0 && consoleSrc.indexOf('静态IP') < 0 && consoleSrc.indexOf('configSetNetwork') < 0);
   check('UART 页面不再宣称子系统重应用/不重启', uartWxml.indexOf('不整机重启') < 0 && uartWxml.indexOf('子系统重应用') < 0 && uartWxml.indexOf('重启生效') >= 0);
   check('协议层不再暴露 configSetNetwork', typeof Protocol.prototype.configSetNetwork === 'undefined');
+  const app = JSON.parse(fs.readFileSync(path.join(ROOT, 'app.json'), 'utf8'));
+  const entries = ['index', 'provision', 'console'];
+  const route = name => 'pages/' + name + '/' + name;
+  assert.deepStrictEqual(app.tabBar.list.map(t => t.pagePath), entries.map(route));
+  assert.deepStrictEqual(app.pages.slice().sort(), entries.concat(
+    ['netcfg', 'mqttcfg', 'blecfg', 'uartcfg', 'routes']).map(route).sort());
+  check('三导航八页面注册完整', app.pages.every(page =>
+    ['.js', '.wxml', '.json'].every(ext => fs.existsSync(path.join(ROOT, page + ext)))));
   const track = ['_verify/contract-selftest.js', '_verify/basic-selftest.js'];
   check('保留两份跟踪的维护测试入口', track.every(function (f) { return fs.existsSync(path.join(ROOT, f)); }), track);
 }
