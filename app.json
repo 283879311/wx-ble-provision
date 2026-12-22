@@ -9,6 +9,7 @@
     "pages/accept/accept",
     "pages/t3/t3",
     "pages/t4/t4",
+    "pages/gateway/gateway",
     "pages/t5/t5",
     "pages/stress/stress",
     "pages/console/console",

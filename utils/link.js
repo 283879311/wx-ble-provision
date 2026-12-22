@@ -17,6 +17,7 @@ const { nameTail } = require('./ble');
  * 广播（P0-6，退避 2/4/8/16/30s）。9s 余量偏薄（T5 run1 #9 relink-failed:scan
  * 即疑似命中），提到 12s 覆盖看门狗兜底路径（T4 §2.1 建议重扫窗口 ≥10s）。 */
 const DEFAULT_SCAN_TIMEOUT = 12000;
+const SCAN_SETTLE_MS = 2000;
 
 /* 拆旧链路后复核「设备重新广播」的等待窗（P1-2，2026-11-10 评审）。
  * TODO(P2-2)：进契约 derived_client_budgets.client_adv_wait_ms 后改读契约值；
@@ -189,7 +190,6 @@ async function ensureLink(ble, protocol, opts) {
        * 覆盖监督超时与手机栈常规恢复窗口；订阅态僵尸链路（设备订阅会话自救 300s，
        * 契约 v1.1）远超本预算——那条路由 link_stale / 适配器重启处理，别指望扫到。
        * error（扫描流程自身失败）不复扫，重试也不会变。 */
-      const SCAN_SETTLE_MS = 2000;
       const attempts = [];
       let found = null;
       for (let i = 0; i < 2 && !found; i++) {
@@ -223,9 +223,9 @@ async function ensureLink(ble, protocol, opts) {
           ' 没发现 NUS 设备：' +
           '确认设备已上电且没有被其它手机连着；Android 还需开启系统定位并授予微信定位权限。' +
           '单次扫描失败不直接判定为固件缺陷；持续 30s 以上仍扫不到时，优先排查「订阅态僵尸链路」' +
-          '（2026-11-09 T4 #4 实证：请求超时后手机栈不拆链，设备 conn=1 依规不广播，' +
-          '固件看门狗又被订阅豁免挡住——特征=设备侧串口 conn=1 且 rx_age_ms>90000，' +
-          '此模式下 adv_retry_count 恒 0，不能用它佐证看门狗健康）；' +
+          '（2026-11-09 T4 #4 实证：请求超时后手机栈不拆链，设备 conn=1 依规不广播；' +
+          '当前固件订阅态按双向静默 300s 才空闲回收（未订阅 90s），短窗扫描不会等到设备自行断开——' +
+          '特征=设备侧串口 conn=1 且 rx_age_ms 持续增长，adv_retry_count 恒 0 不能用它佐证看门狗健康）；' +
           '恢复：点上方「重启蓝牙恢复广播」按钮一键恢复（等价手机关蓝牙再开/强制停止微信）' +
           '→ 链路层断开，设备约 1s 内恢复广播';
         return finish();
@@ -374,4 +374,4 @@ async function ensureLink(ble, protocol, opts) {
   }
 }
 
-module.exports = { ensureLink, loginWithRetry, compareIdentity, DEFAULT_SCAN_TIMEOUT };
+module.exports = { ensureLink, loginWithRetry, compareIdentity, DEFAULT_SCAN_TIMEOUT, SCAN_SETTLE_MS };

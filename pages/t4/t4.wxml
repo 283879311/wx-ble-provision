@@ -36,36 +36,31 @@
 
   <!-- 运行控制 -->
   <view class="card">
-    <view class="row between">
-      <view style="flex: 1; min-width: 0;">
-        <view class="hint">P0 项含断开态取证、配网、救援；NOT_RUN / INCOMPLETE / BLOCKED 都不计入 PASS</view>
-      </view>
-      <view class="tag {{summary.fail || summary.blocked ? 'err' : (summary.pass ? 'ok' : 'blue')}}">
-        {{summary.pass}}P · {{summary.expected}}E · {{summary.fail}}F · {{summary.not_run}}N · {{summary.incomplete}}I · {{summary.blocked}}B
-      </view>
+    <view class="seg">
+      <view class="seg-item {{mode === 'quick' ? 'on' : ''}}" data-mode="quick" bindtap="onMode">快速自检</view>
+      <view class="seg-item {{mode === 'full' ? 'on' : ''}}" data-mode="full" bindtap="onMode">完整回归</view>
     </view>
-
-    <view class="row" style="margin-top: 16rpx;">
-      <button class="btn primary block" bindtap="onRunAll" loading="{{running}}" disabled="{{busy}}">运行全部</button>
-    </view>
+    <view class="hint plan" wx:if="{{mode === 'quick'}}">8 组 · 10 项基础检查，包含一次断链恢复。连续扫网、重复读取和多轮重连可在完整回归中运行。</view>
+    <view class="hint plan" wx:else>17 项自动测试，最后连续扫网。#21 扫描超时后可能重启蓝牙适配器，影响其他 BLE 连接。报告另列 8 项人工待办与阻塞条件，T3 证据单独保存。</view>
+    <button class="btn primary block" bindtap="onRunAll" loading="{{running}}" disabled="{{busy || linking}}">{{running ? '测试中' : (mode === 'quick' ? '开始快速自检' : '运行完整回归')}}</button>
+    <view class="hint plan" wx:if="{{progress}}">{{progress}}</view>
+    <view class="hint plan" wx:if="{{verdict}}">通过 {{summary.pass}} · 失败 {{summary.fail}} · 预期 {{summary.expected}} · 未运行 {{summary.not_run}} · 不完整 {{summary.incomplete}} · 阻塞 {{summary.blocked}}</view>
 
     <view
       wx:if="{{verdict}}"
       class="{{verdictKind === 'fail' ? 'err-box' : (verdictKind === 'ok' ? 'ok-box' : 'warn-box')}}"
       style="margin-top: 16rpx;"
     >
-      <text>{{verdict}}</text>
-      <block wx:if="{{!ready}}">
-        <view class="hint" style="margin-top: 6rpx;">当前断开：第 1 项可立即取证，其余项会自动扫描并连接。</view>
-      </block>
-      <block wx:else>
-        <view class="hint" style="margin-top: 6rpx;">链路已就绪，可直接运行。</view>
-      </block>
+      <text>{{executionText}}</text>
+    </view>
+    <view wx:if="{{signoffText}}" class="{{signoffKind === 'fail' ? 'err-box' : (signoffKind === 'ok' ? 'ok-box' : 'warn-box')}}">
+      <view class="title sm">T4-A 签收</view>
+      <text>{{signoffText}}</text>
     </view>
   </view>
 
   <!-- 检查项 -->
-  <view class="card" wx:for="{{items}}" wx:key="id">
+  <view class="card" wx:for="{{cards}}" wx:key="id">
     <view class="row between">
       <view style="flex: 1; min-width: 0;">
         <view class="title sm">
@@ -88,7 +83,7 @@
         bindtap="onRunOne"
         data-index="{{index}}"
         disabled="{{busy}}"
-      >{{item.manual ? '取证' : '单项运行'}}</button>
+      >{{item.ids.length > 1 ? '运行本组' : '单项运行'}}</button>
     </view>
   </view>
 
@@ -98,7 +93,7 @@
       <view class="title sm">T4 报告</view>
       <button class="btn sm ghost act" bindtap="onCopyReport" disabled="{{busy}}">复制</button>
     </view>
-    <view class="pre mono" style="margin-top: 12rpx;">{{report}}</view>
+    <view class="hint plan">复制可取得逐项明细、设备信息和报文摘要。</view>
   </view>
 
 </view>

@@ -15,7 +15,8 @@ const { equals, utf8Encode } = require('./bytes');
 const { describe, isLinkError } = require('./errors');
 const { DEFAULT_USERNAME, DEFAULT_PASSWORD } = require('./config');
 const credstore = require('./credstore');
-const { ensureLink } = require('./link');
+const loopback = require('./loopback');
+const { ensureLink, SCAN_SETTLE_MS } = require('./link');
 const provision = require('./provision');
 const netdiag = require('./netdiag');
 const BleManager = require('./ble');
@@ -105,7 +106,7 @@ const CHECKS = [
   {
     id: 'reconnect',
     name: '断连与重连',
-    desc: '重新发现/订阅/登录；旧 token 失效；无旧字节混入',
+    desc: '确认目标重新广播，超时复扫一次；重连后核验旧 token 失效、无旧字节混入',
     p0: true,
   },
   {
@@ -209,7 +210,7 @@ const CHECKS = [
     // 2026-10-29 配合清单第 3 条前半：重连路径连续回归（自动取证）
     id: 'relink3',
     name: '重连 3 轮：断开→重连→重登→业务请求',
-    desc: '连续 3 轮断开重连重登后业务请求无 auth_required（原 0x213 断链路径回归）',
+    desc: '连续 3 轮断开重连重登，验证业务请求。两窗扫描超时后可能重启蓝牙适配器，影响其他 BLE 连接。',
     p0: true,
   },
   {
@@ -268,15 +269,23 @@ const CHECKS = [
      * 记 blocked 而不是 manual——否则结论会催人执行一张禁止执行的卡。 */
     blockedBy: '临时口令持久化与应急恢复通道落实前不得执行（当前临时口令仅存内存，中断即不可恢复）',
     manual: true,
-    page: 't3', // 2026-10-27 迁 T3：特权状态变更需人工输入口令受控执行
-    manualHint:
-      '受控手工卡（不进一键自动化，改密是特权状态变更）：点「受控改密卡」输入当前管理员口令。' +
-      '临时口令内存生成，finally 恢复原口令并自动验证；中断可能把设备留在临时口令上，请保持链路稳定。' +
-      'v2 口径：本卡属**一次性特权验收**，首次 PASS 后归档证据即可，后续回归复用有效历史证据，不要求每轮重跑。' +
-      '执行前注意（2026-11-08 审查）：当前临时口令为随机数且只在内存，进程被杀/断电后即不可知——' +
-      '在临时口令持久化与应急恢复通道落实前，不要执行本卡。',
+    page: 't3',
+    manualHint: '受控改密已锁定，当前不执行。',
   },
 ];
+
+// 卡片只负责分组，沿用原用例、判据和编号。
+const QUICK_GROUPS = [
+  { name: 'BLE 发现与连接', ids: ['scan', 'gatt'] },
+  { name: '通知与通道初始化', ids: ['notify'] },
+  { name: '设备识别与登录', ids: ['authinfo'] },
+  { name: '命令分包与重组', ids: ['fragment', 'long'] },
+  { name: '命令并发处理', ids: ['pipeline'] },
+  { name: '双通道并发', ids: ['dual'] },
+  { name: 'DATA 数据传输', ids: ['data'] },
+  { name: '断链恢复', ids: ['reconnect'] },
+];
+const QUICK_IDS = QUICK_GROUPS.reduce((ids, g) => ids.concat(g.ids), []);
 
 /* ---------------- 结果构造 ---------------- */
 
@@ -454,6 +463,40 @@ function hasEvidence(r) {
 function verdictOf(results, opts) {
   const o = opts || {};
   const rows = (results || []).slice();
+  if (o.mode) {
+    const auto = rows.filter(r => !r.manual);
+    const passed = auto.filter(r => stateOf(r) === 'pass').length;
+    const failed = auto.some(r => stateOf(r) === 'fail');
+    const relink = auto.find(r => r.id === 'relink3' && r.extra && r.extra.adapterResets);
+    const recovery = relink ? '#21 调用 resetAdapter ' + relink.extra.adapterResets + ' 次。' : '';
+    if (o.partial || o.mode === 'quick') {
+      const complete = !o.partial && rows.length === QUICK_IDS.length &&
+        QUICK_IDS.every(id => rows.some(r => r.id === id && stateOf(r) === 'pass'));
+      const label = o.partial ? '单项测试' : '快速自检';
+      return {
+        kind: failed ? 'fail' : complete ? 'ok' : 'warn',
+        text: label + ' ' + passed + '/' + (o.partial ? auto.length : QUICK_IDS.length) +
+          ' 通过' + (failed ? '，存在失败项' : complete ? '' : o.partial ? '' : '，未全部通过') +
+          '。' + recovery + '仅覆盖本次测试，不可签收整机。',
+      };
+    }
+    // 自动回归只看自动项。T4-A 另算人工、阻塞、证据等级和豁免，不能反写回归状态。
+    const plan = CHECKS.filter(c => !c.manual);
+    const autoPassed = plan.filter(c => {
+      const matches = auto.filter(r => r.id === c.id);
+      return matches.length === 1 && stateOf(matches[0]) === 'pass';
+    }).length;
+    const complete = auto.length === plan.length && autoPassed === plan.length;
+    const all = rows.length === CHECKS.length && CHECKS.every(c => rows.some(r => r.id === c.id));
+    const signoff = all ? verdictOf(rows) : { kind: 'warn', text: '验收项不完整，不可签收。' };
+    const executionText = '自动回归 ' + autoPassed + '/' + plan.length + ' 通过。' + recovery;
+    return {
+      kind: failed ? 'fail' : complete ? 'ok' : 'warn',
+      autoPassed, autoTotal: plan.length, executionText,
+      signoffKind: signoff.kind, signoffText: signoff.text,
+      text: executionText + signoff.text,
+    };
+  }
   const scoped = rows.filter(function (r) { return scopeOf(r) === 't4a'; });
   const p0 = scoped.filter(function (r) { return tierOf(r) === 'p0'; });
   const p1 = scoped.filter(function (r) { return tierOf(r) === 'p1'; });
@@ -505,6 +548,7 @@ function verdictOf(results, opts) {
     );
   }
   if (segs.length) {
+    if (expL.length) segs.push(expL.length + ' 项 EXPECTED，未计入通过：' + names(expL));
     return Object.assign(res, {
       kind: failL.length ? 'fail' : 'warn',
       text: '不可签收（P0）：' + segs.join('；') + tail + p1Tail,
@@ -684,7 +728,9 @@ async function scanDisconnected(ctx) {
 
   let result = r;
   if (r.status === 'pass') {
-    result = pass(advText + '；' + r.detail + '；已重新连接并恢复订阅');
+    result = restored
+      ? pass(advText + '；' + r.detail + '；已重新连接并恢复订阅')
+      : skip(advText + '；' + r.detail + '；未完成重连和订阅核验，' + (restoreErr || '特征不完整'), 'incomplete');
   } else if (!drop.closed) {
     // 链路没断成：设备很可能仍在连接态、不广播。这不是扫描能力的问题，不能记 FAIL。
     result = expected(
@@ -780,7 +826,7 @@ async function verifyApply(ctx, opts) {
   if (!before.st.mqtt_connected) issues.push('MQTT 未连接');
   /* 契约 v1.1 got_ip 语义（states.json#got_ip_semantics）：IP + 联网验证 + MQTT 就绪三者缺一不交付。
    * 核验判据与 provision 成功判据统一：internet_verified=false 即未完成联网交付（sta_has_ip≠已联网）。 */
-  if (before.st.internet_verified === false) issues.push('联网验证未通过（internet_verified=false，broker 路径不通）');
+  if (before.st.internet_verified !== true) issues.push('未确认联网验证通过（internet_verified）');
 
   const ssid = o.ssid || rec.ssid || before.verdict.formalSsid || '';
   if (!ssid) issues.push('未取到 sta_ssid');
@@ -863,6 +909,7 @@ async function verifyApply(ctx, opts) {
   const s1 = ble.snapshot();
   const problems = [];
   if (!hasIp(after.st)) problems.push('重连后无 IP');
+  if (after.st.internet_verified !== true) problems.push('重连后未确认联网验证通过');
   if (!after.st.mqtt_connected) problems.push('重连后 MQTT 未连接');
   if (!after.verdict.formalSsid) problems.push('重连后未取到正式 SSID');
   else if (after.verdict.formalSsid !== ssid) problems.push('重连后正式配置 SSID 变为 ' + after.verdict.formalSsid);
@@ -887,7 +934,7 @@ async function verifyApply(ctx, opts) {
     '；未匹配响应 0 条，缓冲残留 0B';
 
   // 有「无法确认实际 SSID」的风险时不升格为 PASS（阶段可签收，但这一项证据不完整）
-  return risks.length ? expected(detail + riskText + afterRisk) : pass(detail + afterRisk);
+  return risks.length || afterRisk ? expected(detail + riskText + afterRisk) : pass(detail + afterRisk);
 }
 
 /**
@@ -1064,6 +1111,7 @@ async function rescueVerify(ctx, snapshot, opts) {
     polls += 1;
     problems = [];
     if (!hasIp(cur.st)) problems.push('仍无有效 IP（sta_ip=' + (cur.st.sta_ip || '-') + '）');
+    if (cur.st.internet_verified !== true) problems.push('未确认联网验证通过');
     if (!cur.st.mqtt_connected) problems.push('MQTT 仍未连接');
     const ap = apFieldOf(cur.net);
     if (ap) problems.push('出现 AP 字段（' + ap + '）');
@@ -1161,6 +1209,25 @@ async function checkGatt(ctx) {
 
 /* ---------------- 3. 订阅 ---------------- */
 
+// 所有使用临时回环的测试共用收尾。失败时同时保留测试结果和还原错误。
+async function inLoopback(ctx, run) {
+  const restore = await loopback.begin(ctx, true);
+  let result;
+  try {
+    result = await run(ctx);
+  } catch (err) {
+    result = fail(describe(err).text);
+  } finally {
+    try {
+      const note = await restore();
+      result.detail += ' · ' + note;
+    } catch (err) {
+      result = fail((result ? result.detail : '') + ' · 回环还原失败 ' + describe(err).text);
+    }
+  }
+  return result;
+}
+
 async function checkNotify(ctx) {
   const ble = ctx.ble;
   const protocol = ctx.protocol;
@@ -1179,73 +1246,48 @@ async function checkNotify(ctx) {
   // DATA 方向：开回环 → 订阅后写 20B → 必须收到回传
   const before = ble.snapshot().dataFrames;
   const payload = pattern(20, 3);
-  let got = new Uint8Array(0);
-  const off = ble.on('data', function (chunk) {
-    got = appendBytes(got, chunk);
+  const r = await inLoopback(ctx, async () => {
+    const echo = await roundTrip(ble, payload, 2500);
+    if (!echo.exact) return fail('DATA 回环不一致，期望 20B，收到 ' + echo.got.length + 'B');
+    return pass('20B 逐字节一致');
   });
-  try {
-    await protocol.dataLoopback(true);
-    await ble.write('DATA_RX', payload);
-    await waitFor(function () {
-      return got.length >= 20;
-    }, 2500);
-  } finally {
-    off();
-    try {
-      await protocol.dataLoopback(false);
-    } catch (e) {
-      /* 关闭失败不影响判定 */
-    }
-  }
+  if (r.status !== 'pass') return r;
   const after = ble.snapshot().dataFrames;
 
   if (after <= before) {
     return fail('DATA TX 已订阅，但写 DATA RX 后没有任何回传（先确认 data.loopback 已打开）');
   }
-  if (got.length < 20) {
-    return fail('DATA 回传不完整：期望 20B，收到 ' + got.length + 'B');
-  }
-  if (!equals(payload, got.slice(0, 20))) {
-    return fail('DATA 回传字节不一致（首个差异位于第 ' + firstDiff(payload, got.slice(0, 20)) + ' 字节）');
-  }
   return pass(
     '订阅在写之前完成：CMD 通知 +' + (b1.cmdNotify - b0.cmdNotify) + ' 片，DATA 回环 +' +
-      (after - before) + ' 帧且 20B 逐字节一致'
+      (after - before) + ' 帧，' + r.detail
   );
 }
 
 /* ---------------- 4. 10 次 network.scan ---------------- */
 
-/**
- * scan 超时（network.scan 的 30s 命令超时到期）后的归因，2026-11-08 00:12 真机 #4 新增。
- *
- * 背景：那轮第 1 次 scan 就 timeout，紧接着 relink 两次扫描 26s 扫不到设备 →
- * `_relinkFailedOnce` 锁死 → 后续 21 项 SKIP、报告结论"不可签收"。
- * 但 timeout 的成因有四种，混在一起就会把主机侧问题写成设备缺陷：
- *   - 设备侧断链（30s 内链路被断，scan 期间射频被独占/LL 超时）：只能 relink
- *   - 迟到响应（30s 后才回，链活）：拆链反而更糟——设备要 12s 才恢复广播；不 relink
- *   - 半帧残留：设备发到一半断链，与"被动断链"同类
- *   - 无回声且链路报活：设备卡在 scan（命令没被消费），先探链再决定
- * 纯逻辑，主机自测直接覆盖。
- */
+// 只报告客户端观察值。系统断连回调无法说明哪一端发起了断开。
+// dUnm 仅计入本次请求 id 对应的迟到响应，其他未匹配消息仍须单独报错。
 function classifyScanTimeout(d) {
   const x = d || {};
-  const dDisc = Number(x.dDisc) || 0;
-  const dUnm = Number(x.dUnm) || 0;
-  const pending = Number(x.pending) || 0;
-  if (dDisc > 0) {
-    return { kind: 'device_drop', action: 'relink', text: '设备侧断链（被动断链 +' + dDisc + '）' };
+  if (x.dDisc > 0) {
+    return { kind: 'device_drop', action: 'relink', text: '收到 BLE 断连事件 +' + x.dDisc + '，发起方未知' };
   }
-  if (dUnm > 0) {
-    return { kind: 'late_rsp', action: 'continue', text: '迟到响应 +' + dUnm + '（链路仍活，判设备侧慢）' };
+  if (x.dLocal > 0) {
+    return { kind: 'local_loss', action: 'relink', text: '客户端心跳判离线，物理链路状态待核对' };
   }
-  if (pending > 0) {
-    return { kind: 'half_frame', action: 'relink', text: '半帧残留 ' + pending + 'B（响应发到一半断链）' };
+  if (x.dManual > 0) {
+    return { kind: 'manual_close', action: 'relink', text: '客户端主动关闭连接' };
   }
   if (x.linked === false) {
-    return { kind: 'link_down', action: 'relink', text: '链路已断（无断连事件，连接态滞后）' };
+    return { kind: 'link_down', action: 'relink', text: '客户端显示未连接，未记录到新增断连事件' };
   }
-  return { kind: 'no_echo', action: 'probe', text: '无回声（链路报活但命令 30s 未被执行；2026-11-08 串口实证成因=设备侧扫描被 BLE 共存饿死 DEF-SCAN-002，固件已改默认 scan time，若复现请抓串口 scan 行）' };
+  if (x.pending > 0) {
+    return { kind: 'half_frame', action: 'relink', text: 'CMD 重组缓冲残留 ' + x.pending + 'B' };
+  }
+  if (x.dUnm > 0) {
+    return { kind: 'late_rsp', action: 'continue', text: '收到同 id 迟到响应' };
+  }
+  return { kind: 'no_echo', action: 'probe', text: '未收到匹配响应，客户端仍显示已连接' };
 }
 
 async function checkScanRepeat(ctx) {
@@ -1289,7 +1331,8 @@ async function checkScanRepeat(ctx) {
   let tried = 0; // 用掉的轮次（成功 + 被超时/重连/network_failed 占用的）
   for (let i = 1; i <= 10 && Date.now() - started <= BUDGET; i++) {
     tried = i;
-    const b0 = ble.snapshot();
+    let b0;
+    let sentAt;
     const t0 = Date.now();
     let d;
     try {
@@ -1298,6 +1341,8 @@ async function checkScanRepeat(ctx) {
       for (;;) {
         try {
           await waitScanResidual();
+          b0 = ble.snapshot();
+          sentAt = Date.now();
           d = await protocol.networkScan();
           break;
         } catch (e) {
@@ -1327,44 +1372,76 @@ async function checkScanRepeat(ctx) {
         netFail += 1;
         continue; // 协议允许偶发失败，提示稍后重试即可
       }
-      // 链路级失败（timeout/disconnected 等）：先标定成因，再决定要不要拆链重连。
-      // T4 2026-11-05 #4 教训：一次失败曾让本轮后续 12 项全部 SKIP。重连也失败才终止本项。
-      // 2026-11-08 00:12 真机 #4：第 1 次 scan 超时 → 立即 relink → 设备广播未恢复
-      // （主动断链后 ~12s 不广播）→ 两次扫描 26s 全空 → _relinkFailedOnce 锁死 → 21 项 SKIP。
-      // 这里先给 4s 迟到响应窗口；late_rsp 说明链活，拆链只会更糟。
-      const sA = ble.snapshot();
-      const pA = protocol.snapshot();
-      await sleep(4000);
+      const request = e.requestId || '?';
+      const prefix = '第 ' + i + ' 次 network.scan 失败：' + e.code + ' ' + describe(e).text;
+      if (e.responseId || (e.code !== 'timeout' && !isLinkError(e) && !/^ble_/.test(e.code || ''))) {
+        return fail(prefix + ' · 请求 id=' + request);
+      }
+
+      const failedAt = Date.now();
+      const connectedAtError = !!ble.connected;
+      const mark = protocol.logMark();
+      // 仅在等待响应超时且本地仍在线时等待迟到包，避免将别的 id 当成此次应答。
+      if (e.code === 'timeout' && connectedAtError) await sleep(4000);
       const sB = ble.snapshot();
-      const pB = protocol.snapshot();
+      const late = protocol.logRange(mark).some(function (row) {
+        const x = row.extra;
+        return row.dir === 'rx' && x && x.matched === false && String(x.id) === String(request);
+      });
+      const delta = (key) => (sB[key] || 0) - (b0[key] || 0);
       const cls = classifyScanTimeout({
-        dDisc: (sB.disconnects || 0) - (sA.disconnects || 0),
-        dUnm: (pB.unmatched || 0) - (pA.unmatched || 0),
-        pending: sB.pendingBytes || 0,
+        dDisc: delta('disconnects'),
+        dLocal: delta('localLinkLosses'),
+        dManual: delta('manualDisconnects'),
+        dUnm: late ? 1 : 0,
+        pending: sB.pendingBytes,
         linked: !!ble.connected,
       });
-      scanNotes.push('#' + i + ' ' + e.code + '/' + cls.kind);
+      const note = '#' + i + ' ' + e.code + ' 请求 id=' + request + ' 会话 #' + b0.sessionId + '→#' + sB.sessionId +
+        '，请求至报错 ' + (failedAt - sentAt) + 'ms，观察 ' + (Date.now() - failedAt) + 'ms' +
+        '，客户端连接态（报错→观察结束）' + connectedAtError + '→' + !!ble.connected +
+        '，写 +' + delta('chunks') + ' 片，CMD +' + delta('cmdNotify') + ' 片/' + delta('cmdBytes') + 'B' +
+        '，残留 ' + sB.pendingBytes + 'B，解析错误 +' + delta('parseErrors') + '，' + cls.text;
+      scanNotes.push(note);
       if (cls.action === 'continue') {
         lateRsp += 1;
+        scanDoneAt = Date.now();
         continue;
       }
+      // 同一连接上用只读命令确认 CMD 往返，不能靠本地 GATT 缓存判恢复。
+      if (cls.action === 'probe') {
+        try {
+          await protocol.rawCall('device.info', {});
+          scanNotes.push('device.info 探测成功，保留连接');
+          scanDoneAt = Date.now();
+          continue;
+        } catch (probe) {
+          scanNotes.push('device.info 探测 ' + probe.code);
+          if (probe.responseId) {
+            scanDoneAt = Date.now();
+            continue;
+          }
+        }
+      }
+      const recoveryAt = Date.now();
+      if (ble.connected && ble.sessionId === b0.sessionId) await ble.disconnect();
       const rel = await tryRelink(ctx);
+      scanNotes.push('恢复耗时 ' + (Date.now() - recoveryAt) + 'ms');
       if (rel.ok) {
         relinked += 1;
         continue;
       }
-      return fail(
-        '第 ' + i + ' 次 network.scan 失败：' + e.code + ' ' + describe(e).text +
-        '（成因=' + cls.text + '；自动重连未恢复：' + rel.reason + '）' +
-        (scanNotes.length > 1 ? '；轨迹=' + scanNotes.join(', ') : '')
-      );
+      return fail(prefix + ' · ' + scanNotes.join('；') + '；自动重连未恢复：' + rel.reason);
     }
   }
 
   const p1 = protocol.snapshot();
-  if (!okCount) return fail('10 次扫描均未成功（network_failed ' + netFail + ' 次）');
-  if (p1.unmatched !== p0.unmatched) return fail('扫描期间出现未匹配响应（串包/串道）');
-  if (ble.snapshot().pendingBytes !== 0) return fail('扫描结束后重组缓冲残留 ' + ble.snapshot().pendingBytes + 'B');
+  const trace = scanNotes.length ? ' · 轨迹=' + scanNotes.join('；') : '';
+  if (!okCount) return fail(tried + ' 次扫描均未成功（network_failed ' + netFail + ' 次）' + trace);
+  if (p1.unmatched !== p0.unmatched) {
+    return fail('扫描期间未匹配响应 ' + (p1.unmatched - p0.unmatched) + ' 次，含同 id 迟到响应 ' + lateRsp + ' 次' + trace);
+  }
+  if (ble.snapshot().pendingBytes !== 0) return fail('扫描结束后重组缓冲残留 ' + ble.snapshot().pendingBytes + 'B' + trace);
 
   const span = function (arr) {
     return Math.min.apply(null, arr) + '–' + Math.max.apply(null, arr);
@@ -1372,9 +1449,8 @@ async function checkScanRepeat(ctx) {
   const detail =
     okCount + ' 次成功' + (busyCount ? ' / 固件节流 busy ' + busyCount + ' 次（按残余冷却 ≤3s 重试）' : '') +
     (netFail ? ' / network_failed ' + netFail + ' 次' : '') +
-    (lateRsp ? ' / 迟到响应 ' + lateRsp + ' 次（未拆链）' : '') +
     (relinked ? ' / 断链重连 ' + relinked + ' 次' : '') +
-    ' · 响应 ' + span(bytes) + 'B / ' + span(frames) + ' 片 · 每次 id 匹配、AP 列表可解析、未匹配 0' +
+    ' · 响应 ' + span(bytes) + 'B / ' + span(frames) + ' 片 · 成功响应 id 匹配、AP 列表可解析、未匹配 0' +
     /* DEF-SCAN-002（2026-11-08）：扫描被 BLE 共存饿死时，要么 30s 无回包超时，要么单次耗时
      * 被拉到接近超时。把单次耗时带上，才能在下一次「侥幸成功」里看出劣化趋势。 */
     (durs.length ? ' · 单次耗时 ' + Math.min.apply(null, durs) + '–' + Math.max.apply(null, durs) + 'ms' : '');
@@ -1386,7 +1462,7 @@ async function checkScanRepeat(ctx) {
     const usedMs = Date.now() - started;
     const lost = tried - okCount;
     return expected(
-      detail + ' · 未跑满 10 次：成功 ' + okCount + ' / 用掉 ' + tried + ' 轮' +
+      detail + trace + ' · 未跑满 10 次：成功 ' + okCount + ' / 用掉 ' + tried + ' 轮' +
         (lost > 0 ? '（' + lost + ' 轮被超时/重连/network_failed 占用，未补跑）' : '') +
         ' · 预算 ' + Math.round(BUDGET / 1000) + 's，已用 ' + Math.round(usedMs / 1000) + 's，剩余 ' +
         Math.max(0, Math.round((BUDGET - usedMs) / 1000)) + 's'
@@ -1457,6 +1533,12 @@ async function checkFragment(ctx) {
   }
   if (code === 'timeout') {
     return fail('设备未在超时内响应：' + cap + ' · ' + idText + '（可能丢片或未按 \\n 断行）');
+  }
+  if (code === 'rate_limited') {
+    return skip(
+      '探测命令命中设备限流 [rate_limited]（' + cap + '）：设备未执行该行，本轮未取证；请稍后重跑本项 · ' + idText,
+      'incomplete'
+    );
   }
   if (respId && String(respId) !== String(reqId)) {
     return fail('响应 id 与请求 id 不一致，存在串包 · ' + idText);
@@ -1653,102 +1735,83 @@ async function checkLongRepeat(ctx) {
 
 /* ---------------- 6. 长响应期间插入命令 ---------------- */
 
-async function checkPipeline(ctx) {
-  const ble = ctx.ble;
-  const protocol = ctx.protocol;
-
+// 以协议日志序号区分同一毫秒内的事件。tx 在整行写完后记录，rx 在解析响应时记录。
+// 等到 config.get 已写完且 CMD 正在重组，再发探针，协议层就能按写完时间节流。
+async function pipelineAttempt(ctx) {
+  const { ble, protocol } = ctx;
   const b0 = ble.snapshot();
   const p0 = protocol.snapshot();
+  if (b0.pendingBytes || p0.pending) return expected('已有未完成的命令，FIFO 未覆盖');
+  const mark = protocol.logMark();
+  const start = Date.now();
+  let done = false;
+  let cfgTx;
+  const config = protocol.configGet().then(
+    data => { done = true; return { data }; },
+    error => { done = true; return { error }; }
+  );
+  const observed = await waitFor(() => {
+    if (done) return true;
+    const b = ble.snapshot();
+    if (!b.pendingBytes || b.cmdNotify <= b0.cmdNotify) return false;
+    const log = protocol.logRange(mark);
+    // config.get 可能先自动续期或重试，只取尚未收到响应的那一次。
+    cfgTx = log.filter(e => e.dir === 'tx' && e.extra && e.extra.cmd === 'config.get').pop();
+    return cfgTx && !log.some(e => e.dir === 'rx' && e.extra && e.extra.id === cfgTx.extra.id);
+  }, 3000, 20);
 
-  const t0 = Date.now();
-  const cfgP = protocol.configGet().then(function (d) {
-    return { ok: true, data: d, at: Date.now() - t0 };
-  }, function (e) {
-    return { ok: false, error: e, at: Date.now() - t0 };
-  });
-
-  await sleep(60); // 长响应已经发出一部分
-  /* 一次原始发送。重发时用新的请求 id：协议自身的限流重试也是新 id
-   * （protocol.js:532 传 id: undefined），响应关联始终按 id 完成。
-   * sentAt 用来判定「这一发有没有落在长响应窗口内」——FIFO 证据的前提。 */
-  const opOnce = function (retried) {
-    const sentAt = Date.now() - t0;
-    return protocol
-      .rawCall('operation.get', { operation_id: 'selftest-none-' + Date.now() }, { timeout: 15000 })
-      .then(function (r) {
-        return { ok: true, id: r.id, at: Date.now() - t0, sentAt: sentAt, retried: !!retried };
-      }, function (e) {
-        return {
-          ok: false,
-          code: e.code,
-          id: e.requestId,
-          respId: e.responseId,
-          at: Date.now() - t0,
-          sentAt: sentAt,
-          retried: !!retried,
-        };
-      });
-  };
-
-  let opRes = await opOnce(false);
-  let rateWaitMs = 0;
-  if (!opRes.ok && opRes.code === 'rate_limited') {
-    /* rawCall 主动关了限流重试（noRateRetry），而 rate_limited 在契约里是
-     * transient / retry_after 350ms（errors.json）。按契约补一次重发——
-     * 不能把协议允许的瞬态码记成语义违例。两个 id 都写进 detail 供核对。 */
-    rateWaitMs = contract.retryAfterMs('rate_limited') || 350;
-    await sleep(rateWaitMs);
-    const firstId = opRes.id;
-    opRes = await opOnce(true);
-    opRes.firstId = firstId;
-    opRes.rateWaitMs = rateWaitMs;
+  let op;
+  if (observed && cfgTx && !done) {
+    op = await protocol.rawCall('operation.get',
+      { operation_id: 'selftest-none-' + Date.now() }, { timeout: 15000 }
+    ).then(r => ({ ok: true, id: r.id }), e => ({ code: e.code, id: e.requestId, respId: e.responseId }));
   }
-  const cfgRes = await cfgP;
+  const cfg = await config;
   const b1 = ble.snapshot();
   const p1 = protocol.snapshot();
-
-  if (!cfgRes.ok) return fail('并发期间的 config.get 失败：' + describe(cfgRes.error).text);
-  if (!cfgRes.data || !cfgRes.data.network) return fail('并发期间 config.get 响应不完整');
-  if (opRes.ok) {
-    return expected(
-      '长响应期间发出的 operation.get 返回了 ok（非预期，设备对该假 operation_id 返回了数据）；' +
-        '响应时刻 ' + opRes.at + 'ms，config.get 完成于 ' + cfgRes.at + 'ms'
-    );
-  }
-  if (String(opRes.respId || '') !== String(opRes.id || '')) {
-    return fail('operation.get 响应 id 与请求 id 不匹配（请求 ' + opRes.id + ' / 响应 ' + (opRes.respId || '无') + '）');
-  }
-  if (opRes.code !== 'not_found' && opRes.code !== 'invalid_argument') {
-    if (opRes.retried && opRes.code === 'rate_limited') {
-      return expected(
-        '长响应期间 operation.get 两次都被限流（rate_limited）：首次 id=' + opRes.firstId +
-          '，按契约等 ' + rateWaitMs + 'ms 后以新 id=' + opRes.id + ' 重发仍被拒——' +
-          '未取得 FIFO 证据，不判语义失败（rate_limited 按契约是 transient）'
-      );
-    }
-    return fail('长响应期间 operation.get 返回意外错误：' + opRes.code);
-  }
-  /* FIFO 证据要求请求是在长响应还没结束时发出的。限流重发若已落到窗口外，
-   * 就只验证了语义，不能声称覆盖了并发窗口。 */
-  if (opRes.sentAt >= cfgRes.at) {
-    return expected(
-      'operation.get 发出时（' + opRes.sentAt + 'ms）长响应已结束（' + cfgRes.at + 'ms）' +
-        (opRes.retried ? '，首次撞 rate_limited 后重发落在窗口外' : '') +
-        '——只验证了 ' + opRes.code + '，FIFO 未覆盖'
-    );
-  }
+  if (cfg.error) return fail('并发期间 config.get 失败：' + describe(cfg.error).text);
+  if (!cfg.data || !cfg.data.network) return fail('并发期间 config.get 响应不完整');
   if (p1.unmatched !== p0.unmatched) return fail('长响应期间出现未匹配响应（串包）');
-  if (b1.pendingBytes !== 0) return fail('结束后重组缓冲残留 ' + b1.pendingBytes + 'B');
+  if (b1.pendingBytes || b1.parseErrors !== b0.parseErrors) return fail('长响应重组异常，缓冲残留 ' + b1.pendingBytes + 'B');
+  if (b1.sessionId !== b0.sessionId) return fail('长响应期间 BLE 会话已变化');
+  if (!op) return expected('未观察到 config.get 写完后的分片重组窗口，FIFO 未覆盖', { retryPair: true });
+  if (op.ok) return expected('operation.get 对不存在的 operation_id 返回了 ok，未取得预期错误响应');
+  if (!op.id || String(op.id) !== String(op.respId)) {
+    return fail('operation.get 响应 id 不匹配（请求 ' + op.id + ' / 响应 ' + (op.respId || '无') + '，' + op.code + '）');
+  }
 
-  return pass(
-    'config.get ' + cfgRes.at + 'ms 完成；期间发出的 operation.get（请求 id=' + opRes.id +
-      (opRes.retried
-        ? '；首次 id=' + opRes.firstId + ' 撞 rate_limited，按契约等 ' + rateWaitMs + 'ms 后以新 id 重发'
-        : '') +
-      '）在 ' + opRes.at + 'ms 收到 ' + opRes.code + '，' +
-      (opRes.at >= cfgRes.at ? '响应排在长响应之后（符合 §4.3 FIFO）' : '响应早于长响应结束') +
-      '；未匹配响应 0，缓冲残留 0B'
-  );
+  const log = protocol.logRange(mark);
+  const find = (dir, id) => log.find(e => e.dir === dir && e.extra && String(e.extra.id) === String(id));
+  const cfgId = cfgTx.extra.id;
+  const cfgRx = find('rx', cfgId);
+  const opTx = find('tx', op.id);
+  const opRx = find('rx', op.id);
+  if (!cfgRx || !cfgRx.extra.matched || !opTx || !opRx || !opRx.extra.matched ||
+      opTx.extra.cmd !== 'operation.get' || cfgRx.extra.error || opTx.n <= cfgTx.n) {
+    return fail('两条命令的收发记录不完整或不匹配，config.get id=' + cfgId + '，operation.get id=' + op.id);
+  }
+  const timing = 'config.get id=' + cfgId + ' 写完 +' + (cfgTx.t - start) + 'ms，完成 +' + (cfgRx.t - start) +
+    'ms；operation.get id=' + op.id + ' 写完 +' + (opTx.t - start) + 'ms，+' + (opRx.t - start) + 'ms 收到 ' + op.code;
+  if (op.code === 'rate_limited') return expected(timing + '，探针被限流，FIFO 未覆盖', { retryPair: true });
+  if (op.code !== 'not_found' && op.code !== 'invalid_argument') return fail(timing + '，返回意外错误');
+  if (opRx.n < cfgRx.n) return fail(timing + '，第二条响应先到，违反 FIFO');
+  if (opTx.n >= cfgRx.n || opTx.extra.writeAckLost) {
+    return expected(timing + '，无法确认探针在长响应结束前写完，FIFO 未覆盖', { retryPair: true });
+  }
+  return pass(timing + '，响应符合 §4.3 FIFO，未匹配 0，缓冲残留 0B');
+}
+
+async function checkPipeline(ctx) {
+  const session = ctx.ble.sessionId;
+  const first = await pipelineAttempt(ctx);
+  if (!first.extra || !first.extra.retryPair) return first;
+  // 一旦第一轮结束，只补发 operation.get 无法取得并发证据。最多重新取证一次。
+  const gap = contract.retryAfterMs('rate_limited') || 350;
+  await sleep(gap);
+  if (!ctx.ble.connected || ctx.ble.sessionId !== session) return fail(first.detail + '。重新取证前 BLE 会话已结束');
+  const second = await pipelineAttempt(ctx);
+  second.detail = '首轮 ' + first.detail + '。等待 ' + gap + 'ms 后重新取证。第二轮 ' + second.detail;
+  return second;
 }
 
 /* ---------------- 7. 双通道并发 ---------------- */
@@ -1758,53 +1821,31 @@ async function checkDual(ctx) {
   const protocol = ctx.protocol;
 
   await ble.subscribe('DATA_TX');
-  await protocol.dataLoopback(true);
 
   const payload = pattern(200, 21);
-  let got = new Uint8Array(0);
-  const off = ble.on('data', function (chunk) {
-    got = appendBytes(got, chunk);
-  });
-
   const b0 = ble.snapshot();
   const p0 = protocol.snapshot();
-
-  const cfgPromise = protocol.configGet(); // 长响应
-  await sleep(80); // 让长响应先发出一部分
-  const writePromise = ble.write('DATA_RX', payload); // 同时写 DATA
-
-  let cfg = null;
-  let cfgErr = null;
-  try {
-    cfg = await cfgPromise;
-  } catch (e) {
-    cfgErr = e;
-  }
-  try {
-    await writePromise;
-  } catch (e) {
-    /* 下面统一判定 */
-  }
-  await waitFor(function () {
-    return got.length >= 200;
-  }, 3000);
-  off();
-  try {
-    await protocol.dataLoopback(false);
-  } catch (e) {
-    /* 忽略 */
-  }
-
+  const settled = fn => fn().then(value => ({ value }), error => ({ error }));
+  const [cmd, data] = await Promise.all([
+    settled(() => protocol.configGet()),
+    settled(async () => {
+      await sleep(80);
+      return roundTrip(ble, payload, 3000);
+    }),
+  ]);
+  if (cmd.error) return fail('并发期间 config.get 失败：' + describe(cmd.error).text);
+  if (data.error) return fail('并发期间 DATA 失败：' + describe(data.error).text);
+  const cfg = cmd.value;
+  const got = data.value.got;
   const b1 = ble.snapshot();
   const p1 = protocol.snapshot();
-  const echoed = equals(payload, got.slice(0, 200));
+  const echoed = data.value.exact;
 
-  if (cfgErr) return fail('并发期间 config.get 失败：' + describe(cfgErr).text);
   if (!cfg || !cfg.network) return fail('并发期间 config.get 响应不完整');
   if (!echoed) {
     return fail(
       '并发期间 DATA 回环不一致：期望 200B，收到 ' + got.length + 'B' +
-        (got.length >= 200 ? '，首个差异在第 ' + firstDiff(payload, got.slice(0, 200)) + ' 字节' : '')
+        (got.length >= 200 ? '，首个差异在第 ' + firstDiff(payload, got) + ' 字节' : '')
     );
   }
   if (p1.unmatched !== p0.unmatched) return fail('并发期间出现未匹配响应（串道）');
@@ -1831,87 +1872,47 @@ async function roundTrip(ble, payload, timeoutMs) {
     await waitFor(function () {
       return got.length >= payload.length;
     }, timeoutMs || 2500);
+    // 达到期望长度后继续收尾，捕获下一次通知带来的尾字节。
+    if (got.length >= payload.length) await sleep(150);
   } finally {
     off();
   }
-  return { got: got, exact: equals(payload, got.slice(0, payload.length)), ms: Date.now() - started };
+  return { got: got, exact: equals(payload, got), ms: Date.now() - started };
 }
 
 async function checkData(ctx) {
   const ble = ctx.ble;
-  const protocol = ctx.protocol;
-
   await ble.subscribe('DATA_TX');
-  await protocol.dataLoopback(true);
-
   const rows = [];
-  let hardFail = null;
-
-  async function run(label, size, seed, required) {
+  for (const [size, seed] of [[20, 11], [200, 23], [600, 37], [640, 41]]) {
     const payload = pattern(size, seed);
     const r = await roundTrip(ble, payload, 2500 + size * 4);
-    const lost = Math.max(0, size - r.got.length);
-    rows.push(
-      label + ' ' + size + 'B → ' + r.got.length + 'B' + (r.exact ? ' 一致' : ' 丢/乱 ' + lost + 'B')
-    );
-    if (!r.exact && required && !hardFail) {
-      hardFail =
-        label + ' ' + size + 'B 回环不一致：收到 ' + r.got.length + 'B' +
-        (r.got.length >= size ? '，首个差异在第 ' + firstDiff(payload, r.got.slice(0, size)) + ' 字节' : '');
+    if (!r.exact) {
+      return fail('DATA 回环不一致，期望 ' + size + 'B，收到 ' + r.got.length +
+        'B，首个差异偏移 ' + firstDiff(payload, r.got));
     }
-    return r;
+    rows.push(size + 'B 一致');
   }
 
-  try {
-    await run('单帧', 20, 11, true);
-    await run('长帧', 200, 23, true);
-    await run('长帧', 600, 37, false); // 30 片，可能触及 data_pipe 深度 16 的边界
-    await run('突发', 640, 41, false); // 32×20B 连续写
-  } finally {
-    try {
-      await protocol.dataLoopback(false);
-    } catch (e) {
-      /* 忽略 */
-    }
-  }
-
-  if (hardFail) return fail(hardFail);
-
-  // 退订后不应再有数据；这是「订阅才收得到」的反向证据
+  // 正反对照必须在同一回环条件下完成，退订失败不能伪装成没有数据。
+  const marker = pattern(20, 55);
   let leak = 0;
-  await ble.unsubscribe('DATA_TX');
   try {
-    let got = new Uint8Array(0);
-    const off = ble.on('data', function (chunk) {
-      got = appendBytes(got, chunk);
-    });
+    if (!(await ble.unsubscribe('DATA_TX'))) return fail('DATA TX 退订未成功');
+    const off = ble.on('data', chunk => { leak += chunk.length; });
     try {
-      await ble.write('DATA_RX', pattern(20, 55));
+      await ble.write('DATA_RX', marker);
       await sleep(500);
     } finally {
       off();
     }
-    leak = got.length;
   } finally {
     await ble.subscribe('DATA_TX');
   }
-  if (leak > 0) return fail('DATA TX 退订后仍收到 ' + leak + 'B，订阅状态不可信');
-
-  const lossy = rows.filter(function (r) {
-    return r.indexOf('一致') < 0;
-  });
-
-  const tail =
-    '· 退订后 0B · 无应用层帧头/序号/ACK/重传，GATT 写 success 不等于送达，' +
-    '可靠性不签收（只签收功能与边界）';
-
-  if (lossy.length) {
-    return expected(
-      '单帧/长帧 200B 逐字节一致，但大块回环有丢失：' + lossy.join('；') + '。' +
-        'data_pipe 队列深度 16 且无流控，这是协议边界，不是小程序缺陷 · ' + tail
-    );
-  }
-  return pass(rows.join('；') + ' ' + tail);
+  if (leak) return fail('DATA TX 退订后仍收到 ' + leak + 'B');
+  const restored = await roundTrip(ble, pattern(20, 79), 2500);
+  if (!restored.exact) return fail('复订对照失败，期望 20B，收到 ' + restored.got.length + 'B');
+  return pass(rows.join('、') + ' · 退订后 0B，复订后 20B 一致 · 仅验证本次字节回环，可靠性不签收');
 }
 
 /* ---------------- 9. 断连重连 ---------------- */
@@ -1921,55 +1922,86 @@ async function checkReconnect(ctx) {
   const protocol = ctx.protocol;
   const target = ctx.target;
 
-  if (!target || !target.deviceId) return skip('没有目标设备记录（先扫描连接一次）');
-  if (!protocol.hasCredentials()) return skip('内存中无管理员凭据，无法自动重新登录（请先在设备页登录一次）');
+  if (!target || !target.deviceId) return skip('没有目标设备记录（先扫描连接一次）', 'incomplete');
+  if (!protocol.hasCredentials()) return skip('内存中无管理员凭据，无法自动重新登录（请先在设备页登录一次）', 'incomplete');
 
   const staleToken = protocol.token;
-  if (!staleToken) return skip('当前没有 token，无法验证旧 token 失效');
+  if (!staleToken) return skip('当前没有 token，无法验证旧 token 失效', 'incomplete');
 
+  const s0 = ble.snapshot();
+  if (ble.deviceId && ble.deviceId !== target.deviceId) {
+    return skip('当前连接与验收目标不一致，未执行断连', 'incomplete');
+  }
+  const changed = () => ble.snapshot().sessionId !== s0.sessionId;
   // 0) 先证明探测命令确实受 token 保护：拿一个格式合法的假 token 去发
   //    设备若照收，说明鉴权没生效（P0），或者这条命令本来就不校验 token（要换命令）
   const probe = await pickAuthedCommand(ctx);
   if (probe.error) return fail(probe.error);
 
-  const restore = async function () {
-    try {
-      await ble.connect(target.deviceId, target.name);
-      const inf = await ble.discover();
-      await ble.subscribe('CMD_TX');
-      await ble.subscribe('DATA_TX');
-      return !inf.missing.length;
-    } catch (e) {
-      return false;
-    }
-  };
-
-  const s0 = ble.snapshot();
+  if (changed()) return skip('探测期间会话已切换，未执行断连', 'incomplete');
   const d = await ble.disconnect();
-
-  // 设备侧证据：固件只在收到断连事件时才重启广播，所以「扫得到设备」= 外设真的断了。
-  // 系统的连接状态事件 / getBLEDeviceServices 只代表手机本地 GATT 关了，Android 的连接缓存
-  // 还能把 ACL 留住——那期间立刻重连，外设根本不知道断过，token 当然还在。
-  const adv = await ble.waitForAdvertising(target.deviceId, target.name, ADV_EVIDENCE_WAIT_MS);
-  if (!adv.seen) {
-    const restored = await restore();
-    return skip(
-      '断开后 ' + (adv.ms / 1000).toFixed(1) + 's 内设备未重新广播（close ' + d.attempts + ' 次；' +
-        '系统断连事件：' + (d.eventSeen ? '有' : '无') + '）。' +
-        '外设没恢复广播，说明链路很可能仍被系统连接缓存维持、设备端没收到断连，旧 token 未作废无从判定。' +
-        '本项不判 FAIL（无法区分固件缺陷与手机栈缓存），但「断连→重新广播→旧 token 失效」本轮没有证据，' +
-        '记 INCOMPLETE——P0 不能凭未验证项签收。' +
-        (restored ? '已恢复连接与订阅。' : '恢复订阅失败，请手动重连。') +
-        '重跑时请同时记下设备串口 conn 与 rx_age_ms（conn=1 且 rx_age_ms>90000 即僵尸链路，' +
-        '此模式下 adv_retry_count 恒 0，不能用它佐证看门狗健康）；恢复办法：手机关蓝牙再开，或强制停止微信',
-      'incomplete'
-    );
+  const windows = [];
+  const evidence = () => '本机关闭确认 ' + (d.closed ? '有' : '无') +
+    '，系统断连事件 ' + (d.eventSeen ? '有' : '无') + '；' +
+    windows.join('；间隔 ' + SCAN_SETTLE_MS + 'ms 复扫，');
+  let scanError = false;
+  // #11 必须在同一次断连后采到原设备的广播。两窗之间不能直连、登录或换目标。
+  for (let i = 0; i < 2; i++) {
+    if (i) await sleep(SCAN_SETTLE_MS);
+    if (changed()) return skip(evidence() + '；等待广播时会话已切换，停止取证', 'incomplete');
+    // 不传名称，避免同名但不同 deviceId 的广播成为原设备的断连证据。
+    const adv = await ble.waitForAdvertising(target.deviceId, '', ADV_EVIDENCE_WAIT_MS);
+    const count = Number.isInteger(adv.candidates) ? '，收到 ' + adv.candidates + ' 台 NUS 广播' : '';
+    const observation = adv.error ? '扫描异常 ' + adv.error :
+      adv.seen ? '命中目标，RSSI ' + adv.rssi + 'dBm' : '未扫到目标' + count;
+    windows.push('第 ' + (i + 1) + ' 窗 ' + (adv.ms / 1000).toFixed(1) + 's ' + observation);
+    if (changed()) return skip(evidence() + '；会话已切换，停止取证', 'incomplete');
+    if (adv.seen && !adv.error) {
+      const result = await verifyReconnect(ctx, s0, staleToken, probe).catch(e =>
+        fail('重连核验异常 ' + describe(e).text + (e.code ? ' [' + e.code + ']' : ''))
+      );
+      result.detail = evidence() + '；' + result.detail;
+      return result;
+    }
+    // startScan 已对接口报错做过重试，不能把接口失败当成完整扫描超时。
+    if (adv.error) {
+      scanError = true;
+      break;
+    }
   }
 
+  // 广播缺证时也恢复后续测试所需的登录态，直连成功不能补作广播或旧 token 证据。
+  let recovery;
+  try {
+    await ble.connect(target.deviceId, target.name);
+    const recoverySession = ble.sessionId;
+    const info = await ble.discover();
+    if (info.missing.length) throw new Error('缺少特征 ' + info.missing.join('、'));
+    await ble.subscribe('CMD_TX');
+    await ble.subscribe('DATA_TX');
+    if (ble.deviceId !== target.deviceId || ble.sessionId !== recoverySession) {
+      return skip(evidence() + '；恢复期间设备或会话已变化，未重新登录', 'incomplete');
+    }
+    await protocol.relogin();
+    recovery = '已直连原设备、恢复订阅并重新登录';
+  } catch (e) {
+    recovery = '恢复未完成，' + describe(e).text;
+  }
+  return skip(
+    evidence() + '；' + recovery + '。' +
+    (scanError ? '扫描未正常完成，无法判定设备广播状态' : '无法判断是设备未重新广播还是手机漏扫') +
+    '，旧 token 失效未核验。' +
+    '请单跑 #11，必要时对照设备串口的断开与广播记录。', 'incomplete'
+  );
+}
+
+async function verifyReconnect(ctx, s0, staleToken, probe) {
+  const { ble, protocol, target } = ctx;
   const p0 = protocol.snapshot();
 
   await ble.connect(target.deviceId, target.name);
   const s1 = ble.snapshot();
+  if (ble.deviceId !== target.deviceId) return skip('重连目标已变化，停止取证', 'incomplete');
   if (s1.sessionId <= s0.sessionId) return fail('会话号未递增，说明会话状态没有重置');
   if (s1.pendingBytes !== 0) return fail('重连后重组缓冲残留 ' + s1.pendingBytes + 'B');
 
@@ -1979,54 +2011,40 @@ async function checkReconnect(ctx) {
   await ble.subscribe('CMD_TX');
   await ble.subscribe('DATA_TX');
 
+  if (ble.snapshot().sessionId !== s1.sessionId || ble.deviceId !== target.deviceId) {
+    return skip('订阅期间设备或会话已变化，停止取证', 'incomplete');
+  }
   // 1) 旧 token 必须失效：带旧 token 直接发命令（不走自动重登录）
   let staleCode = 'ok';
   let staleIds = { req: '', res: '' };
   try {
-    const r = await protocol.rawCall(probe.cmd, {}, { token: staleToken, timeout: 8000 });
+    const r = await probeRaw(protocol, probe.cmd, {}, { token: staleToken, timeout: 8000 });
     staleIds = { req: r.id, res: r.id };
   } catch (e) {
     staleCode = e.code || 'error';
     staleIds = { req: e.requestId || '', res: e.responseId || '' };
   }
+  if (staleCode !== 'ok' && staleCode !== 'unauthorized') {
+    return skip('旧 token 探针返回 [' + staleCode + ']，未取得鉴权判定，无法确认旧 token 是否作废', 'incomplete');
+  }
   if (staleCode !== 'unauthorized') {
     return fail(
       '重连后旧 token 仍被接受（' + probe.cmd + ' 返回 ' + staleCode + '），连接级 token 未作废' +
-        '（已确认外设收到断连：断开后 ' + (adv.ms / 1000).toFixed(1) + 's 恢复广播）' +
+        '（已观测到目标重新广播）' +
         (staleIds.req ? '；请求 id=' + staleIds.req + ' 响应 id=' + (staleIds.res || '?') : '')
     );
   }
 
-  // 2) 旧会话字节不应混入新会话：先发唯一 marker，第一帧必须就是它
-  const marker = pattern(20, 99);
-  let first = null;
-  let got = new Uint8Array(0);
-  const off = ble.on('data', function (chunk) {
-    if (first === null) first = chunk.slice(0, 20);
-    got = appendBytes(got, chunk);
-  });
-  let markerOk = false;
-  try {
-    await protocol.dataLoopback(true);
-    await ble.write('DATA_RX', marker);
-    await waitFor(function () {
-      return got.length >= 20;
-    }, 2500);
-    markerOk = first ? equals(marker, first) : false;
-  } finally {
-    off();
-    try {
-      await protocol.dataLoopback(false);
-    } catch (e) {
-      /* 忽略 */
-    }
-  }
-  if (!markerOk) {
-    return fail('重连后 DATA 首帧不是 marker（收到 ' + got.length + 'B），存在旧会话字节混入');
-  }
-
-  // 3) 重新登录 + 两条命令确认链路可用
+  // 从新连接建立即计数，覆盖订阅、旧 token 探测、登录和开启回环阶段。
   await protocol.relogin();
+  const markerResult = await inLoopback(ctx, async () => {
+    const earlyBytes = ble.snapshot().dataBytes - s1.dataBytes;
+    const r = await roundTrip(ble, pattern(20, 99), 2500);
+    return earlyBytes === 0 && r.exact ? pass('marker 一致') :
+      fail('重连后 DATA marker 不一致，提前收到 ' + earlyBytes + 'B，marker 窗口共 ' + r.got.length + 'B');
+  });
+  if (markerResult.status !== 'pass') return markerResult;
+
   const newToken = protocol.token;
   if (!newToken) return fail('重新登录后仍未拿到 token');
   if (newToken === staleToken) return fail('重新登录后设备下发了与旧 token 相同的值，无法证明按连接轮换');
@@ -2043,8 +2061,7 @@ async function checkReconnect(ctx) {
   if (p1.pending > 0) return fail('重连后仍有 ' + p1.pending + ' 个请求未结算');
 
   return pass(
-    '会话 #' + s0.sessionId + ' → #' + s1.sessionId + '（设备侧确认断连：断开后 ' +
-      (adv.ms / 1000).toFixed(1) + 's 恢复广播，RSSI ' + adv.rssi + 'dBm），重新发现 ' + info.total + ' 个特征并订阅；' +
+    '会话 #' + s0.sessionId + ' → #' + s1.sessionId + '（设备侧确认断连），重新发现 ' + info.total + ' 个特征并订阅；' +
       '旧 token 在 ' + probe.cmd + ' 上被拒（unauthorized）；新 token 已轮换；' +
       'DATA 首帧即 marker（无旧字节）；重新登录后 device.info/config.get 正常；' +
       '未匹配响应 0 条，缓冲残留 0B'
@@ -2431,6 +2448,32 @@ async function checkOpSemantics(ctx) {
 
 /* ---------------- 11. 登录与 device.info（矩阵 #3） ---------------- */
 
+/* 负向探针的 rate_limited 重试。
+ *
+ * rawCall 默认 noRateRetry（保持“首个回包”语义，不能被自动重登/改写掩盖），
+ * 但 rate_limited 是设备端 BLE 通道的传输层节流（5 次/秒、最短 200ms 间隔）：
+ * 该命令**没有执行**，不是鉴权/协议答案。2026-12-21 T4 真机串口实证
+ * （C8E4 / 1.3-24485527-dirty）：
+ *   id=55 auth.login      → ble_cmd: ble cmd rate limited（距上一条 device.status 180ms）
+ *   id=57 network.status  → ble_cmd: ble cmd rate limited（距上一条 auth.login 150ms）
+ * 报告因此把 #18 错误口令、#19 token 大小写误记为 FAIL。
+ * 这里只对 rate_limited 等待 retry_after（≥350ms）后原样重发同一探针（同 token/口令，
+ * 新请求 id），最多 3 次；仍限流则抛回 rate_limited，由调用方按“未取证”处理，不判 FAIL。 */
+async function probeRaw(protocol, cmd, args, opts) {
+  const retryMs = Math.max((contract.retryAfterMs && contract.retryAfterMs('rate_limited')) || 350, 350);
+  let last = null;
+  for (let i = 0; i < 3; i++) {
+    try {
+      return await protocol.rawCall(cmd, args, opts);
+    } catch (e) {
+      last = e;
+      if (!e || e.code !== 'rate_limited') throw e;
+      if (i < 2) await sleep(retryMs);
+    }
+  }
+  throw last;
+}
+
 async function checkAuthInfo(ctx) {
   const protocol = ctx.protocol;
   const notes = [];
@@ -2439,11 +2482,19 @@ async function checkAuthInfo(ctx) {
   let info = null;
   let infoErr = null;
   try {
-    info = await protocol.rawCall('device.info', {}, { noRateRetry: true });
+    info = await probeRaw(protocol, 'device.info', {}, { noRateRetry: true });
   } catch (e) {
     infoErr = e;
   }
-  if (infoErr) return fail('device.info 失败：' + infoErr.code + ' ' + describe(infoErr).text);
+  if (infoErr) {
+    if (infoErr.code === 'rate_limited') {
+      return skip(
+        'device.info 连续命中设备限流 [rate_limited]：本轮未取得 device.info 内容，不计 PASS；请稍后重跑本项',
+        'incomplete'
+      );
+    }
+    return fail('device.info 失败：' + infoErr.code + ' ' + describe(infoErr).text);
+  }
   const data = info.data || {};
   const versions = data.protocol_versions;
   const vText = Array.isArray(versions) ? versions.join('/') : String(versions || '-');
@@ -2507,7 +2558,8 @@ async function checkBadCred(ctx) {
 
   let err = null;
   try {
-    await protocol.rawCall(
+    await probeRaw(
+      protocol,
       'auth.login',
       { username: DEFAULT_USERNAME, password: '__definitely_wrong__' },
       { noAuthRetry: true, noRateRetry: true }
@@ -2516,6 +2568,12 @@ async function checkBadCred(ctx) {
     err = e;
   }
   if (!err) return fail('错误口令登录被接受：鉴权未生效（执行表 #6）');
+  if (err.code === 'rate_limited') {
+    return skip(
+      '错误口令探针连续命中设备限流 [rate_limited]：未取得鉴权判定（rate_limited 是传输节流，不是口令校验结果）；请稍后重跑本项',
+      'incomplete'
+    );
+  }
   if (err.code !== 'unauthorized' && err.code !== 'invalid_credentials') {
     return fail('错误口令登录返回 ' + err.code + '，应为 unauthorized（v1）/ invalid_credentials（v0）');
   }
@@ -2523,9 +2581,15 @@ async function checkBadCred(ctx) {
   // 既有会话不受影响：登录失败不应作废其它会话
   let err2 = null;
   try {
-    await protocol.rawCall('network.status', {});
+    await probeRaw(protocol, 'network.status', {});
   } catch (e) {
     err2 = e;
+  }
+  if (err2 && err2.code === 'rate_limited') {
+    return skip(
+      '错误口令被拒 [' + err.code + ']，但既有会话复核连续命中限流 [rate_limited]：未完成「既有会话不受影响」校验；请稍后重跑本项',
+      'incomplete'
+    );
   }
   if (err2) return fail('错误口令登录后既有 token 失效（' + err2.code + '）：登录失败不应作废其它会话');
   if (protocol.token !== beforeToken) return fail('错误口令登录后客户端 token 发生了变化');
@@ -2570,7 +2634,7 @@ async function checkTokenCase(ctx) {
   for (let i = 1; i <= 2; i++) {
     const t0 = Date.now();
     try {
-      const r = await protocol.rawCall('network.status', {}, { token: probe, noAuthRetry: true, noRateRetry: true });
+      const r = await probeRaw(protocol, 'network.status', {}, { token: probe, noAuthRetry: true, noRateRetry: true });
       attempts.push('第 ' + i + ' 次 ' + (Date.now() - t0) + 'ms 回包 ok');
       return fail(
         dirText + '变体 token 被接受：token 未按原样比对（执行表 #17）· 请求 id=' + (r && r.id) +
@@ -2599,6 +2663,13 @@ async function checkTokenCase(ctx) {
         '）：本轮未取得设备回包，不能据此判定大小写比对。链路疑似假死，断开重连后单独重跑本项'
     );
   }
+  if (err.code === 'rate_limited') {
+    return skip(
+      dirText + '变体探测连续命中设备限流 [rate_limited]：未取得鉴权判定（rate_limited 是传输节流，不是 token 比对结果）；请稍后重跑本项 · ' +
+        attempts.join('；'),
+      'incomplete'
+    );
+  }
   if (err.code !== 'unauthorized') {
     return fail(
       dirText + '变体 token 返回 ' + err.code + '，应为 unauthorized（' + attempts.join('；') + '）'
@@ -2619,9 +2690,15 @@ async function checkTokenCase(ctx) {
 
   let err2 = null;
   try {
-    await protocol.rawCall('network.status', {});
+    await probeRaw(protocol, 'network.status', {});
   } catch (e) {
     err2 = e;
+  }
+  if (err2 && err2.code === 'rate_limited') {
+    return skip(
+      dirText + '变体 token 被拒 [unauthorized]，但原 token 复核连续命中限流 [rate_limited]：未完成「原 token 仍有效」校验；请稍后重跑本项',
+      'incomplete'
+    );
   }
   if (err2) return fail('探测后原 token 失效（' + err2.code + '）：拒绝变体不应影响原 token');
 
@@ -2648,11 +2725,6 @@ async function checkLoopbackStatus(ctx) {
   const protocol = ctx.protocol;
   if (!protocol.loggedIn) return skip('未登录，无法回归原现象');
   const before = protocol.stats.authRetries;
-  try {
-    await protocol.dataLoopback(true);
-  } catch (e) {
-    return fail('data.loopback 失败：' + describe(e).text);
-  }
   let st = null;
   try {
     st = await protocol.networkStatus();
@@ -2693,6 +2765,30 @@ async function checkRelink3(ctx) {
    * 写进证据——是「设备不广播」还是「手机侧配额」，必须能区分。 */
   const ROUND_GAP_MS = ctx.roundGapMs === undefined ? 6000 : Math.max(0, Number(ctx.roundGapMs) || 0);
   const rounds = [];
+  const initial = ble.snapshot();
+  let adapterResets = 0;
+  let missedWindows = 0;
+  // 一次 ensureLink 可包含两个扫描窗口。报错的那次启动不算完整的未命中窗口。
+  function linkNote(r) {
+    const scan = r.scan;
+    const attempts = scan && scan.attempts || 0;
+    const misses = scan && scan.outcome === 'timeout' ? attempts : Math.max(0, attempts - 1);
+    missedWindows += misses;
+    const outcome = !scan ? '' : scan.outcome === 'timeout' ? attempts + ' 窗超时'
+      : scan.outcome === 'error' ? '扫描接口异常'
+      : scan.outcome === 'ok' && attempts > 1 ? '复扫命中' : '';
+    return r.ms + 'ms' + (outcome ? '（' + outcome + '）' : '');
+  }
+
+  function finish(result) {
+    const end = ble.snapshot();
+    const scans = (end.scanStarts || 0) - (initial.scanStarts || 0);
+    const apiErrors = (end.scanFailures || 0) - (initial.scanFailures || 0);
+    result.extra = { scans, missedWindows, apiErrors, adapterResets };
+    result.detail += '。本项共扫描 ' + scans + ' 次，未发现设备 ' + missedWindows +
+      ' 窗，扫描接口报错 ' + apiErrors + ' 次，调用 resetAdapter ' + adapterResets + ' 次。' + rounds.join('；');
+    return result;
+  }
   /* 凭据优先级：ctx 显式提供 > 会话内存凭据（此前登录用过的）> 用户保存的长期凭据 > 默认账号。
    * 不能硬编码默认口令：改过口令的设备上会把「重连回归」误判成「登录失败」。 */
   const creds = (protocol && protocol.credentials) || {};
@@ -2707,11 +2803,16 @@ async function checkRelink3(ctx) {
         : savedCred
           ? savedCred.password
           : DEFAULT_PASSWORD;
+  const link = () => ensureLink(ble, protocol, {
+    target: { deviceId: target.deviceId, name: target.name },
+    username, password, scanTimeout: ctx.scanTimeoutMs,
+  });
+
   for (let i = 1; i <= 3; i++) {
     if (i > 1) await sleep(ROUND_GAP_MS);
+    const started = Date.now();
     const s0 = ble.snapshot();
-    /* 断链前的设备侧快照：adv_retry_count 稳定 + connected=true 说明设备健康，
-       若随后手机「扫不到」，责任在主机侧扫描（而不是设备不广播）。 */
+    // 断链前快照只作参考，无法证明断开后是否恢复广播。
     let preBle = null;
     try {
       const ds = await protocol.deviceStatus();
@@ -2719,104 +2820,75 @@ async function checkRelink3(ctx) {
     } catch (e) {
       preBle = null; // 旧固件无 device.status：留空，不阻断
     }
-    const preText = preBle
-      ? '断开前 ble.connected=' + (preBle.connected ? 'true' : 'false') +
-        ' adv_retry=' + preBle.adv_retry_count + ' last_error=' + (preBle.last_error || 'none')
-      : '断开前 device.status 不可用';
     try {
       await ble.disconnect();
-    } catch (e) { /* 已断则忽略 */ }
-    let r = await ensureLink(ble, protocol, {
-      target: { deviceId: target.deviceId, name: target.name },
-      username: username,
-      password: password,
-      scanTimeout: ctx.scanTimeoutMs, // 未传走 link.js 默认 12s×2 窗（自测桩可缩短）
-    });
-    const s1 = ble.snapshot();
-    const scanStarts = (s1.scanStarts || 0) - (s0.scanStarts || 0);
-    const scanFails = (s1.scanFailures || 0) - (s0.scanFailures || 0);
-    const scanNote =
-      '扫描 ' + scanStarts + ' 次' + (scanFails ? '（失败 ' + scanFails + ' 次：' + (s1.lastScanError || '未知') + '）' : '');
-    let adapterResetNote = '';
-    if (!r.ok || !r.loggedIn) {
-      const scanHint =
-        r.scan && r.scan.attempts > 1
-          ? '（已退避复扫 ' + r.scan.attempts + ' 次窗口，累计约 ' + Math.round(r.scan.ms / 1000) + 's 仍未发现）'
-          : '';
-      const errText = r.error || '未知原因';
-      /* 扫描 API 级失败：错误来自 startBluetoothDevicesDiscovery，设备侧根本没被问到。
-         这类失败不能算「重连回归失败」，要指明是主机侧扫描条件。 */
-      const apiFail = /系统异常|10008|startBluetooth/i.test(errText) || (scanFails > 0 && !r.linked);
-      /* P1-3（2026-11-10 评审）：扫描两窗超时 + 断开前设备侧 connected=true
-         → 订阅态僵尸链路形态（手机栈半开：本地 disconnect 只关 GATT，设备
-         conn=1 依规不广播；#11/#21 同一现象两种结论的根源）。按契约
-         timing.derived_client_budgets.link_recovery（设备自救 300s ≫ 客户端 26s，
-         适配器重启是唯一快速恢复路径）：先试一次 resetAdapter，救回则本轮继续；
-         仍失败记 INCOMPLETE——不判 FAIL（设备侧未证实缺陷），但重连回归本轮
-         没有证据，P0 不能凭它签收，与 #11 同判。 */
-      const lockStaleShape =
-        !apiFail && r.scan && r.scan.outcome === 'timeout' && preBle && preBle.connected === true;
-      if (lockStaleShape) {
-        let r2 = null;
-        let resetFail = '';
-        try {
-          await ble.resetAdapter();
-          r2 = await ensureLink(ble, protocol, {
-            target: { deviceId: target.deviceId, name: target.name },
-            username: username,
-            password: password,
-            scanTimeout: ctx.scanTimeoutMs,
-          });
-        } catch (e) {
-          resetFail = 'resetAdapter 后重连异常 [' + ((e && e.code) || '?') + ']：' + describe(e).text;
-        }
-        if (r2 && r2.ok && r2.loggedIn) {
-          r = r2;
-          adapterResetNote =
-            '（第 ' + i + ' 轮原扫描超时，经 resetAdapter 恢复后重连成功）';
-        } else {
-          return skip(
-            '第 ' + i + '/3 轮重连未完成（stage=' + r.stage + '）：' + errText + scanHint +
-              ' · ' + scanNote + ' · ' + preText + (resetFail ? ' · ' + resetFail : '') +
-              ' · 判读：lock_stale 形态（断开前 connected=true + adv_retry=' +
-              (preBle ? preBle.adv_retry_count : '?') + ' + 两窗扫描超时；rx_age_ms>90s 需串口复核）——' +
-              '手机栈半开、设备依规不广播，本项不判 FAIL（无法区分固件缺陷与手机栈缓存），' +
-              '但「断开→重连→重登→业务请求」本轮无证据，记 INCOMPLETE；' +
-              'resetAdapter 已试一次未恢复，请手动关开手机蓝牙后重跑本项',
-            'incomplete'
-          );
-        }
-      } else {
-        return fail(
-          '第 ' + i + '/3 轮重连未完成（stage=' + r.stage + '）：' + errText + scanHint +
-            ' · ' + scanNote + ' · ' + preText +
-            (apiFail
-              ? ' · 判读：扫描 API 级失败（设备未被询问），优先查手机侧扫描配额/扫描冷却；重连回归需在扫描可用时重跑'
-              : '')
-        );
+    } catch (e) { /* 下方检查是否确实建立了新会话 */ }
+    const logins = protocol.stats.authLogins;
+    const first = await link();
+    const phases = ['首次建链 ' + linkNote(first)];
+    let r = first;
+    const timedOut = first.scan && first.scan.outcome === 'timeout';
+    const startErrors = (ble.snapshot().scanFailures || 0) - (s0.scanFailures || 0);
+
+    // 保留现有恢复条件。超时说明手机没发现设备，不能据此断定设备未广播。
+    const attemptReset = !first.ok && timedOut && !startErrors && preBle && preBle.connected === true;
+    if (attemptReset) {
+      adapterResets++;
+      const resetStart = Date.now();
+      let reset;
+      let threw = false;
+      try {
+        reset = await ble.resetAdapter();
+      } catch (e) {
+        threw = true;
+        reset = { ok: false, code: e.code || describe(e).text };
       }
+      phases.push('resetAdapter ' + (Date.now() - resetStart) + 'ms' +
+        (reset && reset.ok ? '' : '（未确认成功 ' + (reset && reset.code || '未知') + '）'));
+      // 重启接口返回 ok=false 时仍允许 ensureLink 重新打开适配器，但不能报告重启已成功。
+      if (!threw) {
+        r = await link();
+        phases.push('再次建链 ' + linkNote(r));
+        if (r.ok && r.loggedIn) phases.push(reset && reset.ok ? '经 resetAdapter 恢复' : '后续重连成功');
+      }
+    }
+
+    const record = () => {
+      const end = ble.snapshot();
+      const starts = (end.scanStarts || 0) - (s0.scanStarts || 0);
+      const errors = (end.scanFailures || 0) - (s0.scanFailures || 0);
+      rounds.push('#' + i + ' 全轮 ' + (Date.now() - started) + 'ms · ' + phases.join(' · ') +
+        ' · 扫描 ' + starts + ' 次' + (errors ? '（接口报错 ' + errors + ' 次，' + (end.lastScanError || '未知') + '）' : '') +
+        ' · 断开前 adv_retry=' + (preBle ? preBle.adv_retry_count : '?'));
+    };
+    if (!r.ok || !r.loggedIn) {
+      record();
+      const error = '第 ' + i + '/3 轮重连未完成（stage=' + r.stage + '）';
+      if (attemptReset) {
+        const reason = r === first ? '适配器重启未确认成功' :
+          r.scan && r.scan.outcome === 'timeout' ? '重启后扫描仍超时' : (r.code || r.error || '重连失败');
+        return finish(skip(error + '，' + reason +
+          '。lock_stale 形态（断开前 connected=true，首次两窗超时），resetAdapter 已试一次，原因需串口复核', 'incomplete'));
+      }
+      return finish(fail(error + '，' + (timedOut ? '扫描超时，手机未发现目标' : r.error || '未知原因')));
+    }
+    if (!(ble.snapshot().sessionId > s0.sessionId && protocol.stats.authLogins > logins)) {
+      record();
+      return finish(skip('第 ' + i + '/3 轮未取得新会话和重新登录的完整证据', 'incomplete'));
     }
     const before = protocol.stats.authRetries;
     try {
       await protocol.networkStatus();
     } catch (e) {
-      return fail('第 ' + i + '/3 轮业务请求失败（' + ((e && e.code) || '?') + '）：' + describe(e).text + ' · ' + scanNote);
+      record();
+      return finish(fail('第 ' + i + '/3 轮业务请求失败（' + (e.code || '?') + '）：' + describe(e).text));
     }
-    if (protocol.stats.authRetries - before !== 0) {
-      return fail('第 ' + i + '/3 轮业务请求出现 auth_required 重试（原现象复现）');
+    record();
+    if (protocol.stats.authRetries !== before) {
+      return finish(fail('第 ' + i + '/3 轮业务请求出现 auth_required 重试（原现象复现）'));
     }
-    rounds.push(
-      '#' + i + ' link=' + r.ms + 'ms' + (r.scan && r.scan.attempts > 1 ? '（复扫命中）' : '') +
-        ' · ' + scanNote + ' · adv_retry=' + (preBle ? preBle.adv_retry_count : '?') +
-        adapterResetNote
-    );
   }
-  const drift = ble.snapshot();
-  return pass(
-    '3 轮断开→重连→重登全部成功，业务请求均无 auth_required（' + rounds.join(' · ') + '）' +
-      ' · 轮间间隔 ' + ROUND_GAP_MS + 'ms 规避 Android 扫描配额 · 本次扫描失败累计 ' +
-      (drift.scanFailures || 0) + ' 次'
-  );
+  return finish(pass('3 轮断开→重连→重登全部成功，业务请求均无 auth_required 重试，轮间间隔 ' + ROUND_GAP_MS + 'ms'));
 }
 
 /* ---------------- 14. 受控改密卡（矩阵 #16） ---------------- */
@@ -2998,14 +3070,14 @@ const RUNNERS = {
   long: checkLong,
   longRepeat: checkLongRepeat,
   pipeline: checkPipeline,
-  dual: checkDual,
-  data: checkData,
+  dual: ctx => inLoopback(ctx, checkDual),
+  data: ctx => inLoopback(ctx, checkData),
   reconnect: checkReconnect,
   opsem: checkOpSemantics,
   authinfo: checkAuthInfo,
   badcred: checkBadCred,
   tokencase: checkTokenCase,
-  'loopback-status': checkLoopbackStatus,
+  'loopback-status': ctx => inLoopback(ctx, checkLoopbackStatus),
   relink3: checkRelink3,
 };
 
@@ -3032,7 +3104,7 @@ async function runCheck(id, ctx) {
      * 这类不能记 manual：manual 会进 todo，结论就变成「去跑一下」，而卡片
      * 恰恰写着不许跑；blocked 会带着解除条件进阻塞清单。 */
     result = def.blockedBy
-      ? blocked('客观条件不具备：本卡当前不得执行（解除条件见阻塞项清单）——' + (def.manualHint || ''), def.blockedBy)
+      ? blocked(def.manualHint, def.blockedBy)
       : skip('待人工执行：' + (def.manualHint || ''), 'manual');
   } else if (def.needConnection !== false && (!ctx.ble || !ctx.ble.connected)) {
     // 断链不再直接 SKIP：先尝试自动重连（T4 2026-11-05 #4 教训：
@@ -3084,13 +3156,21 @@ async function runCheck(id, ctx) {
 async function runAll(ctx, onUpdate, opts) {
   const o = opts || {};
   const except = o.except || [];
+  // #4 的 Wi-Fi 连扫可能使 BLE 长时间不可用。批量时最后执行，报告仍按原编号排列。
+  const order = CHECKS.filter(c => except.indexOf(c.id) < 0 && (!o.quick || QUICK_IDS.includes(c.id)));
+  if (o.quick) order.sort((a, b) => QUICK_IDS.indexOf(a.id) - QUICK_IDS.indexOf(b.id));
+  const scanIndex = order.findIndex(c => c.id === 'scanRepeat');
+  if (scanIndex >= 0) order.push(order.splice(scanIndex, 1)[0]);
   const results = [];
-  for (let i = 0; i < CHECKS.length; i++) {
-    const def = CHECKS[i];
-    if (except.indexOf(def.id) >= 0) continue;
+  for (const def of order) {
     if (onUpdate) onUpdate(def.id, 'running', results.slice());
     const r = await runCheck(def.id, ctx);
-    results.push(r);
+    if (def.id === 'scanRepeat' && order.length > 1) {
+      r.detail = '[批量最后执行] ' + r.detail;
+      results.splice(scanIndex, 0, r);
+    } else {
+      results.push(r);
+    }
     if (onUpdate) onUpdate(def.id, r.status, results.slice(), r);
   }
   return results;
@@ -3126,10 +3206,16 @@ function skipRest(reason, except) {
     /* 卡片自带禁令的（#25）与链路无关：整批跳过时也不能被写成「等重连后重跑」。 */
     if (c.blockedBy) {
       row.status = 'blocked';
-      row.detail = '客观条件不具备：本卡当前不得执行（解除条件见阻塞项清单）——' + (c.manualHint || '');
+      row.detail = c.manualHint;
       row.reason = '';
       row.blockedBy = c.blockedBy;
       row.state = 'blocked';
+    } else if (c.manual) {
+      row.reason = 'manual';
+      row.detail = '待人工执行：' + c.manualHint;
+    } else if (isSelfLink(c)) {
+      row.reason = 'incomplete';
+      row.state = 'incomplete';
     }
     return row;
   });
@@ -3139,7 +3225,7 @@ function skipRest(reason, except) {
 function buildReport(results, meta) {
   const lines = [];
   const m = meta || {};
-  lines.push('BLE 小程序验收自检报告（T4）');
+  lines.push('BLE 小程序验收自检报告（T4）' + (m.partial ? ' · 单项' : m.mode === 'quick' ? ' · 快速自检' : m.mode === 'full' ? ' · 自动回归及人工待办' : ''));
   lines.push('时间：' + (m.time || '-'));
   lines.push('设备：' + (m.deviceName || '-') + ' · ' + (m.deviceId || '-'));
   if (m.targetName || m.targetId) {
@@ -3161,10 +3247,11 @@ function buildReport(results, meta) {
       '链路：会话 #' + (e.sessionId || '-') + ' · 写分片 ' + e.writeChunk + 'B（不主动协商 MTU' +
         (e.mtu ? '，实际 ' + e.mtu + '）' : '）') +
         ' · 通知分片 ' + (e.notifyCount ? e.notifyMin + '–' + e.notifyMax + 'B（均 ' + e.notifyAvg + 'B / ' + e.notifyCount + ' 片）' : '未记录') +
-        ' · 断链 主动 ' + (e.manualDisconnects || 0) + ' / 被动 ' + (e.disconnects || 0) + ' 次' +
+        ' · 累计断链 主动 ' + (e.manualDisconnects || 0) + ' / 被动 ' + (e.disconnects || 0) + ' 次' +
+        (e.localLinkLosses ? ' / 心跳判离线 ' + e.localLinkLosses + ' 次' : '') +
         '（本机确认关闭 ' + (e.linkCloseConfirmed || 0) + ' 次 / 设备侧广播确认 ' + (e.advConfirmed || 0) + ' 次）' +
-        /* 扫描证据（#21 判读用）：启动次数/失败次数＝手机侧扫描配额是否被打满 */
-        (e.scanStarts ? ' · 扫描启动 ' + e.scanStarts + ' 次' + (e.scanFailures ? '（失败 ' + e.scanFailures + ' 次）' : '') : '') +
+        /* 累计接口报错与单项扫描窗口未命中分开记录。 */
+        (e.scanStarts ? ' · 累计扫描启动 ' + e.scanStarts + ' 次' + (e.scanFailures ? '（接口报错 ' + e.scanFailures + ' 次）' : '') : '') +
         (e.notifyOverChunk ? ' · 超 20B 通知 ' + e.notifyOverChunk + ' 片（片被合并/MTU 变化）' : '')
     );
   }
@@ -3178,7 +3265,7 @@ function buildReport(results, meta) {
     const st = stateOf(r);
     const why = st === 'not_run' || st === 'incomplete' || st === 'blocked' ? skipReason(r) : '';
     lines.push(
-      (i + 1) + '. ' + r.name + ' [' + (STATE_TEXT[st] || st) + '] (' + r.ms + 'ms)' +
+      (r.no || i + 1) + '. ' + r.name + ' [' + (STATE_TEXT[st] || st) + '] (' + r.ms + 'ms)' +
         (tierOf(r) === 'p1' ? ' [P1]' : '') +
         (scopeOf(r) !== 't4a' ? ' [' + String(scopeOf(r)).toUpperCase() + ']' : '') +
         (why && why !== 'manual' ? ' · 归因=' + (SKIP_REASON_TEXT[why] || why) : '') +
@@ -3227,7 +3314,8 @@ function buildReport(results, meta) {
     }).join('、');
   };
   lines.push(
-    '  P0（T4-A 功能项 ' + p0rows.length + ' 项）：PASS ' + cntIn(p0rows, 'pass') +
+    (m.partial || m.mode === 'quick' ? '  P0（本次测试 ' : '  P0（T4-A 功能项 ') + p0rows.length + ' 项）：PASS ' + cntIn(p0rows, 'pass') +
+      ' / EXPECTED ' + cntIn(p0rows, 'expected') +
       ' / FAIL ' + cntIn(p0rows, 'fail') +
       ' / NOT_RUN ' + cntIn(p0rows, 'not_run') +
       ' / INCOMPLETE ' + cntIn(p0rows, 'incomplete') +
@@ -3271,7 +3359,7 @@ function buildReport(results, meta) {
 
   /* v2（2026-11-08）：结论由 verdictOf 统一产出，页面与报告共用同一份规则，
    * 不再各写一套（v1 曾出现页面说「待重跑」、报告说「不可签收」的漂移）。 */
-  const v = verdictOf(results, { partial: !!m.partial });
+  const v = verdictOf(results, { partial: !!m.partial, mode: m.mode });
   lines.push('口径：v2（P0/P1 + 5 状态，2026-11-08 起）；v1 对照见 docs/T4验收口径v2_状态模型与审计对照_2026-11-08.md');
   /* 修订说明只在真的触发时写进报告，不然每份报告都挂一条与本次无关的话。 */
   const revHit = results.some(function (r) {
@@ -3335,7 +3423,7 @@ function buildReport(results, meta) {
 }
 
 module.exports = {
-  CHECKS,
+  CHECKS, QUICK_GROUPS, QUICK_IDS,
   runCheck,
   runAll,
   skipRest,

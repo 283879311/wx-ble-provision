@@ -31,8 +31,8 @@
       <view class="tag {{m.state === 'pass' ? 'ok' : (m.state === 'fail' || m.state === 'blocked' ? 'err' : (m.state === 'expected' || m.state === 'incomplete' ? 'warn' : 'blue'))}}">{{m.statusText}}</view>
     </view>
     <view class="hint" style="margin-top: 8rpx;">{{m.desc}}</view>
-    <view class="hint">{{m.manualHint}}</view>
-    <view wx:if="{{m.blockedBy}}" class="hint" style="margin-top: 8rpx; color: #8a5312;">解除条件：{{m.blockedBy}}（满足后请重跑本卡，不要一直留在 BLOCKED）</view>
+    <view wx:if="{{!m.locked}}" class="hint">{{m.manualHint}}</view>
+    <view wx:if="{{m.blockedBy}}" class="hint" style="margin-top: 8rpx; color: #8a5312;">解除条件：{{m.blockedBy}}</view>
     <view wx:if="{{m.detail}}" class="hint mono" style="margin-top: 8rpx; white-space: pre-wrap;">{{m.detail}}</view>
 
     <view wx:if="{{m.id === 'apply'}}" class="row" style="margin-top: 10rpx;">
@@ -50,16 +50,11 @@
       <button class="btn sm ghost act" bindtap="onMtuRecord" data-index="{{midx}}" disabled="{{busy}}">记录权限/MTU</button>
     </view>
 
-    <view wx:if="{{m.id === 'pwdchange'}}" class="row" style="margin-top: 10rpx;">
-      <button class="btn sm ghost act" bindtap="onPwdChangeCard" data-index="{{midx}}" disabled="{{busy}}">受控改密卡</button>
-    </view>
-
     <view wx:if="{{m.id === 'bothos-ios' || m.id === 'bothos-android'}}" class="row" style="margin-top: 10rpx;">
       <button class="btn sm ghost act" bindtap="onBothosRecord" data-index="{{midx}}" disabled="{{busy}}">记录本机证据</button>
     </view>
     <view wx:if="{{m.id === 'concurrent401'}}" class="row" style="margin-top: 10rpx;">
       <button class="btn sm primary act" bindtap="onProbe401" data-index="{{midx}}" disabled="{{busy}}">跑 #23 时序实验</button>
-      <button class="btn sm ghost act" style="margin-left: 12rpx;" bindtap="onCardMark" data-index="{{midx}}" disabled="{{busy}}">记录走查结果</button>
     </view>
     <view wx:if="{{m.id === 'cross-device'}}" class="row" style="margin-top: 10rpx;">
       <button class="btn sm ghost act" bindtap="onCardMark" data-index="{{midx}}" disabled="{{busy}}">记录走查结果</button>

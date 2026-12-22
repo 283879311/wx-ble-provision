@@ -1,0 +1,12 @@
+.hint, .actions, .input { margin-top: 16rpx; }
+.actions { flex-wrap: wrap; gap: 12rpx; }
+.result { margin: 24rpx 0 16rpx; padding: 20rpx; border-radius: 12rpx; white-space: pre-wrap; word-break: break-all; font-size: 25rpx; line-height: 1.65; }
+.result.ok { color: #126947; background: #effaf4; }
+.result.warn { color: #845001; background: #fff6e0; }
+.result.fail { color: #ac2929; background: #fff1f1; }
+.entry { display: flex; align-items: center; border-bottom: 1rpx solid #eef0f3; font-size: 25rpx; min-height: 78rpx; text-align: center; }
+.entry text { width: 17%; }
+.entry text:first-child { width: 43%; text-align: left; }
+.entry switch { width: 23%; transform: scale(.8); }
+picker { width: 31%; }
+.option { padding: 16rpx; border-radius: 12rpx; background: #f2f4f7; margin-top: 10rpx; }

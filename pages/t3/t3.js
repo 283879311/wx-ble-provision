@@ -24,7 +24,6 @@ const {
   rescueCapture,
   rescueCleanup,
   rescueVerify,
-  pwdChangeControlled,
   skip,
   blocked,
   pass,
@@ -132,11 +131,12 @@ Page(Object.assign({}, core.shared, {
         name: c.name,
         desc: c.desc,
         manualHint: c.manualHint || '',
-        status: 'idle',
-        state: 'idle',
-        statusText: MANUAL_STATUS_TEXT.idle,
+        status: c.blockedBy ? 'blocked' : 'idle',
+        state: c.blockedBy ? 'blocked' : 'idle',
+        statusText: c.blockedBy ? MANUAL_STATUS_TEXT.blocked : MANUAL_STATUS_TEXT.idle,
         detail: '',
-        blockedBy: '',
+        locked: !!c.blockedBy,
+        blockedBy: c.blockedBy || '',
         ms: 0,
       })),
     });
@@ -167,13 +167,14 @@ Page(Object.assign({}, core.shared, {
       this.setData({
         manuals: this.data.manuals.map((m) => {
           const s = saved[m.id];
-          if (!s) return m;
+          if (m.locked || !s) return m;
           /* running 只可能来自上次页面被销毁时的中断：回落未运行，保留 detail 供查看 */
           const st = s.status === 'running' ? 'idle' : s.status;
           return Object.assign({}, m, {
             status: st,
-            state: st === 'skip' ? 'not_run' : st,
-            statusText: MANUAL_STATUS_TEXT[st] || MANUAL_STATUS_TEXT.idle,
+            reason: s.reason || '',
+            state: st === 'skip' ? stateOf(s) : st,
+            statusText: MANUAL_STATUS_TEXT[st === 'skip' ? stateOf(s) : st] || MANUAL_STATUS_TEXT.idle,
             detail: typeof s.detail === 'string' ? s.detail : '',
             /* v2：BLOCKED 必须带着解除条件一起恢复，否则就成了无出路的黑洞 */
             blockedBy: typeof s.blockedBy === 'string' ? s.blockedBy : '',
@@ -195,7 +196,7 @@ Page(Object.assign({}, core.shared, {
   _persist() {
     saveState({
       items: this.data.items.map((it) => ({ id: it.id, status: it.status, note: it.note })),
-      manuals: this.data.manuals.map((m) => ({ id: m.id, status: m.status, detail: m.detail, ms: m.ms, blockedBy: m.blockedBy || '' })),
+      manuals: this.data.manuals.map((m) => ({ id: m.id, status: m.status, detail: m.detail, ms: m.ms, reason: m.reason || '', blockedBy: m.blockedBy || '' })),
       rescue: this._rescueSnapshot || null,
       at: Date.now(),
     });
@@ -223,7 +224,7 @@ Page(Object.assign({}, core.shared, {
 
   _markM(id, patch) {
     const manuals = this.data.manuals.map(function (m) {
-      if (m.id !== id) return m;
+      if (m.id !== id || m.locked) return m;
       const next = Object.assign({}, m, patch);
       if (patch.status) {
         next.state = patch.status === 'running' ? 'running' : stateOf(next);
@@ -237,14 +238,14 @@ Page(Object.assign({}, core.shared, {
 
   /** 人工卡：先把状态置为 running，跑 fn() 后写回结果（自 t4._runManual 迁入） */
   async _runManual(id, fn) {
-    if (this._anyRunning()) return;
+    if (this._anyRunning() || this.data.manuals.some(m => m.id === id && m.locked)) return;
     this.setData({ running: true });
     this._syncBusy();
     this._markM(id, { status: 'running', detail: '核验中…' });
     const started = Date.now();
     try {
       const r = await fn();
-      this._markM(id, { status: r.status, detail: r.detail, ms: Date.now() - started });
+      this._markM(id, { status: r.status, detail: r.detail, reason: r.reason || '', blockedBy: r.blockedBy || '', ms: Date.now() - started });
     } catch (err) {
       this._markM(id, { status: 'fail', detail: '异常：' + (err.message || err), ms: Date.now() - started });
     } finally {
@@ -540,7 +541,7 @@ Page(Object.assign({}, core.shared, {
           }
           if (out.verdict === 'invalid') {
             return {
-              status: 'skip',
+              status: 'skip', reason: 'incomplete',
               detail: lines.join('\n') + '\n判定：实验无效（INCOMPLETE，不能判 PASS）——先排除「取不到两条真实 401 / id 不匹配 / 超时」',
             };
           }
@@ -563,6 +564,7 @@ Page(Object.assign({}, core.shared, {
   onCardMark(e) {
     if (this._anyRunning()) return;
     const item = this.data.manuals[e.currentTarget.dataset.index];
+    if (!item || item.id !== 'cross-device') return;
     wx.showActionSheet({
       itemList: ['标记 PASS（已按卡上判据核验）', '标记 FAIL', '标记 SKIP（未执行）', '标记 BLOCKED（条件不具备）'],
       success: (r) => {
@@ -598,31 +600,6 @@ Page(Object.assign({}, core.shared, {
     });
   },
 
-  async onPwdChangeCard(e) {
-    if (this._anyRunning()) return;
-    const item = this.data.manuals[e.currentTarget.dataset.index];
-    if (!(await this._ensureForManual())) return;
-    wx.showModal({
-      title: '受控改密卡（#16）',
-      content:
-        '流程：原口令登录 → 改密到临时口令 → 验证 sessions_invalidated 与本地 token 清空 → ' +
-        '临时口令登录 → 恢复原口令 → 原口令登录验证。\n临时口令内存生成，异常时自动恢复；全程不写入报告。',
-      editable: true,
-      placeholderText: '输入当前管理员口令',
-      confirmText: '开始改密',
-      cancelText: '取消',
-      success: (res) => {
-        if (!res.confirm) return;
-        const oldPwd = String(res.content || '');
-        if (!oldPwd) {
-          wx.showToast({ title: '口令不能为空', icon: 'none' });
-          return;
-        }
-        this._runManual(item.id, () => pwdChangeControlled(this._ctx(), oldPwd));
-      },
-    });
-  },
-
   /* ---------------- 报告 / 工具 ---------------- */
 
   _counts() {
@@ -651,6 +628,7 @@ Page(Object.assign({}, core.shared, {
     lines.push('== 人工配合卡（自 T4 迁入） ==');
     this.data.manuals.forEach((m) => {
       lines.push('[' + (m.statusText || m.status) + '] ' + m.name + (m.ms ? '（' + Math.round(m.ms / 100) / 10 + 's）' : ''));
+      if (m.blockedBy) lines.push('    解除条件 ' + m.blockedBy);
       if (m.detail) {
         m.detail.split('\n').forEach((l) => lines.push('    ' + l));
       }
@@ -673,7 +651,7 @@ Page(Object.assign({}, core.shared, {
   onReset() {
     this.setData({
       items: this.data.items.map((it) => Object.assign({}, it, { status: '待测', note: '' })),
-      manuals: this.data.manuals.map((m) =>
+      manuals: this.data.manuals.map((m) => m.locked ? m :
         Object.assign({}, m, { status: 'idle', state: 'idle', statusText: MANUAL_STATUS_TEXT.idle, detail: '', blockedBy: '', ms: 0 })
       ),
       rescueHint: '',

@@ -2,7 +2,7 @@
  * 验收中心（hub）：只做导航与链路状态，不再承载 T4/T5 的检查项。
  *
  * 拆页动机：原来一页塞了 15+ 张卡，T4 自身就超长，滚动定位全靠手感。
- * 现在 hub 只保留「四个入口 + 各自上次结果摘要」，具体执行在子页。
+ * 现在 hub 只保留「各测试入口 + 各自上次结果摘要」，具体执行在子页。
  *
  * 摘要跨页留存的关键约束：
  *   - 只存计数，不存报告全文（storage 与口令记忆共用配额）；
@@ -16,9 +16,15 @@ const store = require('../../utils/accept-store');
 const CARDS = [
   {
     key: 't4',
-    title: 'T4 · 功能自检',
-    desc: 'P0 主链路、配网、救援、网络诊断',
+    title: 'T4 · 快速自检与完整回归',
+    desc: '快速检查 8 组，完整回归 17 项自动测试',
     path: '/pages/t4/t4',
+  },
+  {
+    key: 'gateway',
+    title: '网关配置验收',
+    desc: '六向路由、MQTT 独占与 UART 驱动参数',
+    path: '/pages/gateway/gateway',
   },
   {
     key: 't5',

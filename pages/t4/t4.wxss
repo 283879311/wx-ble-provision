@@ -19,3 +19,6 @@
   color: #1a6dff;
   font-weight: 600;
 }
+
+.seg-item { flex: 1; text-align: center; }
+.plan { margin: 16rpx 0; line-height: 1.6; }

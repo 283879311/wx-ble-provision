@@ -72,6 +72,7 @@ Page({
     this._devMap = {};
     this._manualUntil = 0; // 页面主动断开的时间窗：事件落在窗内不算「设备断电」
     this._pageVisible = true;
+    this._viewEpoch = 0;
     // 「记住密码」初始态：有存档即勾选（存量记录兼容）；无存档时预填出厂默认
     this.setData({ remember: credstore.hasSaved() });
     // 预填优先级：用户保存过的长期凭据（勾选记住密码时登录成功保存的）> 出厂默认 admin/123456
@@ -91,8 +92,11 @@ Page({
     // 手动连接成功后复位——避免弹窗后每次 onShow 又自动连走
     this._autoConnectPaused = false;
     this._acPromptOpen = false; // 设备缺席弹窗待答：待答期间不续拍、不叠窗（2026-11-09）
-    this._onDevices = (list) => this.mergeDevices(list || []);
+    this._onDevices = (list) => {
+      if (this._pageVisible) this.mergeDevices(list || []);
+    };
     this._onAdapter = (res) => {
+      if (!this._pageVisible) return;
       this.setData({
         adapterHint: res.available
           ? ''
@@ -137,7 +141,8 @@ Page({
       });
       // 断开后回填长期凭据（保存过才有），重连后一键登录
       this._refillFromSaved();
-      const manual = Date.now() < (this._manualUntil || 0);
+      if (!this._pageVisible) return;
+      const manual = (info && info.manual) || Date.now() < (this._manualUntil || 0);
       if (manual) {
         this.log('err', '蓝牙连接已断开：设备侧 token 同步作废，重连后需重新登录');
       } else {
@@ -236,6 +241,11 @@ Page({
     if (this.data.discovering && !ble.scanning) this.setData({ discovering: false });
 
     if (ble.connected) {
+      if (!ble.resolved || !ble.isSubscribed('CMD_TX')) {
+        // 上次离页时可能刚建好 GATT，还没有完成命令通道订阅。
+        this._link(ble.deviceId, ble.deviceName, true);
+        return;
+      }
       this.setData({
         connected: true,
         connectedId: ble.deviceId,
@@ -244,6 +254,7 @@ Page({
         tokenLeft: protocol.tokenRemaining(),
       });
       if (ble.resolved) this._logResolved(ble.resolved);
+      this._startHeartbeat();
       if (protocol.loggedIn) this.startTokenTimer();
       if (!this.data.deviceInfo) {
         protocol
@@ -282,19 +293,23 @@ Page({
    *  上次设备在场直连；缺席满 3 个扫描窗口 → 弹窗（连最强 / 手动选）；
    *  「手动选择」后暂停自动连接，手动连接成功后恢复。 */
   async _maybeAutoConnect(opts) {
-    if (!AUTO_CONNECT_ENABLED) return;
+    if (!AUTO_CONNECT_ENABLED || !this._pageVisible) return;
     if (this._autoConnectPaused) return; // 用户已选择手动接管，不再抢
     if (this._autoConnecting) return;
     if (ble.connected || this.data.connecting || this.data.reconnecting || this.data.discovering) return;
     this._autoConnecting = true;
+    const epoch = this._viewEpoch;
+    const active = () => this._pageVisible && this._viewEpoch === epoch;
     const isRetry = !!(opts && opts.retry);
     try {
       const r = await attemptAutoConnect(ble, {
+        active,
         log: (kind, text) => this.log('sys', text),
         windowMs: AUTO_CONNECT_SCAN_WINDOW_MS,
         // 重试驱动（断电观察）用短冷却：3 个窗口约 30s 内跑完，弹窗不必等用户来回切页
         cooldownMs: isRetry ? 2000 : undefined,
       });
+      if (!active()) return;
       if (r.skipped) {
         const msSkipped = acNext(r);
         if (msSkipped === 0) return; // busy：占用中的那次调用负责续拍
@@ -334,6 +349,7 @@ Page({
       if (this._pageVisible && !this._autoConnectPaused && !ble.connected) this._scheduleAcRetry(5000);
     } finally {
       this._autoConnecting = false;
+      if (!active() && this._pageVisible) this._scheduleAcRetry(1000);
     }
   },
 
@@ -368,18 +384,23 @@ Page({
    */
   _startHeartbeat() {
     this._stopHeartbeat();
+    if (!this._pageVisible || !ble.connected) return;
+    const session = ble.sessionId;
+    const active = () => this._pageVisible && ble.connected && ble.sessionId === session && this._hbTimer === timer;
     this._probeFails = 0;
     this.setData({ probeRssi: '检测中', probeAt: '' });
     const tick = async () => {
-      if (!ble.connected) {
-        this._stopHeartbeat();
+      if (!active()) {
+        if (this._hbTimer === timer) this._stopHeartbeat();
         return;
       }
       try {
         const rssi = await ble.probeRssi();
+        if (!active()) return;
         this._probeFails = 0;
         this.setData({ probeRssi: rssi + 'dBm', probeAt: stamp() });
       } catch (e) {
+        if (!active()) return;
         this._probeFails += 1;
         const d = describe(e);
         this.log('err', '设备心跳失败（' + this._probeFails + '/' + DEVICE_PROBE_FAIL_LIMIT + '）：' + d.text);
@@ -391,8 +412,9 @@ Page({
         }
       }
     };
+    const timer = setInterval(tick, DEVICE_PROBE_INTERVAL_MS);
+    this._hbTimer = timer;
     tick();
-    this._hbTimer = setInterval(tick, DEVICE_PROBE_INTERVAL_MS);
   },
 
   _stopHeartbeat() {
@@ -419,6 +441,7 @@ Page({
       cancelText: emptyWindow ? '继续等待' : '手动选择',
       success: (res) => {
         this._acPromptOpen = false;
+        if (!this._pageVisible) return;
         if (res.confirm && best) {
           this.log('sys', '按选择连接信号最强设备「' + (best.name || best.deviceId) + '」（' + best.rssi + 'dBm）');
           this._link(best.deviceId, best.name, true);
@@ -445,17 +468,25 @@ Page({
     });
   },
 
-  onHide() {
+  // 设备页与 T4 共用 ble。离页取消观察，旧回调不得重连或关闭新会话。
+  _leaveDevicePage() {
+    this._pageVisible = false;
+    this._viewEpoch += 1;
+    if (this.data.connecting) this.setData({ connecting: '' });
+    this._clearAcRetry();
+    this._stopHeartbeat();
+    this.stopTokenTimer();
     protocol.onLog = null;
     protocol.onSessionInvalidated = null;
     this.stopScan();
   },
 
+  onHide() {
+    this._leaveDevicePage();
+  },
+
   onUnload() {
-    protocol.onLog = null;
-    protocol.onSessionInvalidated = null;
-    this.stopScan();
-    this.stopTokenTimer();
+    if (this._pageVisible) this._leaveDevicePage();
     ble.off('devices', this._onDevices);
     ble.off('adapter', this._onAdapter);
     ble.off('disconnected', this._onDisconnected);
@@ -707,21 +738,30 @@ Page({
   /** 连接 -> 发现 -> 订阅（先 CMD 后 DATA）-> device.info（登录由用户在表单点「登录」触发；
    *  autoLogin 参数为自动连接路径的兼容签名，现仅作标记，页面不再自动登录） */
   async _link(deviceId, name, autoLogin) {
+    const epoch = this._viewEpoch;
+    let session;
+    const active = () => this._pageVisible && epoch === this._viewEpoch &&
+      (session === undefined || session === ble.sessionId);
     // 连接前收掉扫描态：ble.connect 内部会停底层扫描，这里同步页面 discovering
     // 与年龄 ticker，否则连接后按钮卡在「停止」、扫描键"没反应"（2026-10-29 用户反馈）
     await this.stopScan();
+    if (!active()) return;
     this.setData({ connecting: deviceId, errText: '', errHint: '' });
     this.log('sys', '正在连接 ' + (name || deviceId));
 
     try {
-      await ble.connect(deviceId, name);
+      await ble.connect(deviceId, name, active);
+      if (!active()) return;
+      session = ble.sessionId;
       this.log('sys', 'GATT 已连接 · 会话 #' + ble.sessionId + '（旧缓冲已清空）');
 
       const info = await ble.discover();
+      if (!active()) return;
       this._logResolved(info);
 
       // 顺序关键：先订阅 TX，再写 RX
       await ble.subscribe('CMD_TX');
+      if (!active()) return;
       this.log('sys', '已订阅 CMD TX → ' + shortUuid(info.chars.CMD_TX.id));
 
       if (info.chars.DATA_TX) {
@@ -735,7 +775,9 @@ Page({
         this.log('err', '设备未提供 DATA TX 特征，DATA 通道不可用');
       }
 
+      if (!active()) return;
       const device = await protocol.deviceInfo();
+      if (!active()) return;
       /* 身份行（C/B）：把「这条链路到底是谁」写进日志。广播名是请求方带进来的，
          只有 device_id + build_sha 能自证——21:48 串台时界面上一直显示 65D8。 */
       this.log('sys', 'device.info ok：' + (device.model || '-') + ' / ' + (device.firmware || '-') +
@@ -785,6 +827,7 @@ Page({
           const ad = describe(e);
           this.log('err', '自动登录失败 [' + ad.code + '] ' + ad.text + '，请在上方手动登录');
         }
+        if (!active()) return;
         this.setData({ loggedIn: protocol.loggedIn, tokenLeft: protocol.tokenRemaining() });
       }
       if (protocol.loggedIn) {
@@ -796,6 +839,8 @@ Page({
         this.log('sys', '请在上方「设备登录」输入账号密码登录（已预填，确认无误直接点登录即可）');
       }
     } catch (err) {
+      // 迟到的发现/订阅失败不得拆掉已经交给 T4 的连接。
+      if (!active()) return;
       const d = describe(err);
       this.setData({ connecting: '', errText: d.text, errHint: d.hint, reconnecting: false });
       this.log('err', '连接失败 [' + d.code + '] ' + d.text);

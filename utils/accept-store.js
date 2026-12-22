@@ -49,10 +49,43 @@ function clear() {
   }
 }
 
+// 完整回归的绿色标记只表示自动项全部通过。签收结论独立显示。
+function fullRegressionLine(s) {
+  let { autoPassed, autoTotal, signoffKind } = s;
+  let kind = s.verdictKind;
+  if (autoTotal === undefined) {
+    // 兼容旧摘要：当时 verdictKind 混入了人工待办，只有结论首句保存了自动项分母。
+    const score = /^自动回归 (\d+)\/(\d+) 通过。/.exec(s.verdict || '');
+    if (!score || Number(score[1]) !== s.pass) return null;
+    autoPassed = Number(score[1]);
+    autoTotal = Number(score[2]);
+    signoffKind = s.verdictKind;
+    kind = s.fail > 0 ? 'fail' : autoPassed === autoTotal && s.fail === 0 ? 'ok' : 'warn';
+  }
+  if (!Number.isInteger(autoTotal) || autoTotal <= 0 || !Number.isInteger(autoPassed) ||
+      autoPassed < 0 || autoPassed > autoTotal) return null;
+  const state = kind === 'ok' ? '通过' : kind === 'fail' ? '失败' : '未完成';
+  return {
+    text: '自动回归 ' + autoPassed + '/' + autoTotal + ' ' + state,
+    kind, at: s.at || 0,
+    signoff: signoffKind === 'ok' ? 'T4-A 可签收' : 'T4-A 签收条件未满足，详见本轮报告',
+    signoffKind,
+  };
+}
+
 /** 摘要一行文案，hub 用 */
 function lineOf(mod) {
   const s = get(mod);
   if (!s) return { text: '尚未运行', kind: 'idle', at: 0 };
+  if (mod === 't4' && s.mode === 'full' && !s.partial) {
+    const line = fullRegressionLine(s);
+    if (line) return line;
+  }
+  if (mod === 't4' || mod === 'gateway') {
+    const kind = s.verdictKind || 'warn';
+    const state = kind === 'fail' ? '失败' : kind === 'ok' ? '通过' : '待核验';
+    return { text: (s.label || '上次测试') + ' · ' + state, kind, at: s.at || 0 };
+  }
   if (mod === 'stress') {
     const parts = [];
     if (s.verdict) parts.push(s.verdict);

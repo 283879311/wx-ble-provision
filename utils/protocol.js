@@ -846,6 +846,10 @@ class Protocol {
     return this._call('network.profile.delete', { ssid: ssid });
   }
 
+  uartRuntime() {
+    return this._call('uart.runtime', {}, { timeout: 10000 });
+  }
+
   dataLoopback(enabled) {
     return this._call('data.loopback', { enabled: !!enabled });
   }

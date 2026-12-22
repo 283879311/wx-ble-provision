@@ -34,7 +34,7 @@
     </view>
   </view>
 
-  <!-- 四个模块入口 -->
+  <!-- 验收模块入口 -->
   <view
     class="card"
     wx:for="{{cards}}"
@@ -50,6 +50,9 @@
       <view
         class="tag {{summaries[item.key].kind === 'ok' ? 'ok' : (summaries[item.key].kind === 'fail' ? 'err' : (summaries[item.key].kind === 'warn' ? 'warn' : 'blue'))}}"
       >{{summaries[item.key].text}}</view>
+    </view>
+    <view wx:if="{{summaries[item.key].signoff}}" class="hint" style="margin-top: 10rpx; color: {{summaries[item.key].signoffKind === 'ok' ? '#0a7040' : '#8a5312'}};">
+      {{summaries[item.key].signoff}}
     </view>
     <view wx:if="{{item.key === 'stress' && stressRunning}}" class="hint" style="margin-top: 8rpx; color: #8a5312;">
       压测进行中：进入页面可查看实时进度（切页不会中断）

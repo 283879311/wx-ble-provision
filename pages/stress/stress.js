@@ -14,6 +14,7 @@
  * 3. **不承诺测不了的东西**。对端只监听时只能签收提交量，报告标 N/A。
  */
 const { ble, protocol } = require('../../utils/session');
+const loopback = require('../../utils/loopback');
 const core = require('../../utils/accept-core');
 const S = require('../../utils/stress');
 const P = require('../../utils/pframe');
@@ -100,13 +101,12 @@ Page(Object.assign({}, core.shared, {
   },
 
   onUnload() {
+    this._unloaded = true;
     this._detached = true;
     if (this._run && this._run.state() === 'running') {
       this._run.abort('page-unload');
     }
-    // 页面没了仍要还原设备状态，否则 UART 页会看到数据被回环
-    this._restoreLoopback();
-    this._setGlobalRunning(false);
+    // 启动和中止都由 onStart 的 finally 统一还原，避免两次写入相互覆盖。
   },
 
   /* ---------------- 参数 ---------------- */
@@ -153,7 +153,7 @@ Page(Object.assign({}, core.shared, {
   },
 
   onPickMode(e) {
-    if (this.data.running) return;
+    if (this.data.running || this.data.busy) return;
     const v = e.currentTarget.dataset.v;
     if (v === this.data.mode) return;
     // L0 只收没有本机发送量，帧数/速率由对端决定，这里保留参数仅供命令生成
@@ -162,31 +162,31 @@ Page(Object.assign({}, core.shared, {
   },
 
   onPickPeer(e) {
-    if (this.data.running) return;
+    if (this.data.running || this.data.busy) return;
     this.setData({ peer: e.currentTarget.dataset.v });
     this._refreshDerived();
   },
 
   onPickFrame(e) {
-    if (this.data.running) return;
+    if (this.data.running || this.data.busy) return;
     this.setData({ frameLen: Number(e.currentTarget.dataset.v) });
     this._refreshDerived();
   },
 
   onPickCount(e) {
-    if (this.data.running) return;
+    if (this.data.running || this.data.busy) return;
     this.setData({ frames: Number(e.currentTarget.dataset.v) });
     this._refreshDerived();
   },
 
   onPickRate(e) {
-    if (this.data.running) return;
+    if (this.data.running || this.data.busy) return;
     this.setData({ rate: Number(e.currentTarget.dataset.v) });
     this._refreshDerived();
   },
 
   onNewRunId() {
-    if (this.data.running) return;
+    if (this.data.running || this.data.busy) return;
     this._newRunId();
     this._refreshDerived();
   },
@@ -201,24 +201,12 @@ Page(Object.assign({}, core.shared, {
 
   /* ---------------- 设备回环状态守卫 ---------------- */
 
-  async _readLoopback() {
-    try {
-      const r = await protocol.configGet(['data']);
-      const d = (r && r.data) || {};
-      if (typeof d.loopback === 'boolean') return d.loopback;
-      if (d.loopback && typeof d.loopback.enabled === 'boolean') return d.loopback.enabled;
-      return null;
-    } catch (e) {
-      return null;
-    }
-  },
-
   /** 记录当轮 UART 波特率，报告里要能复现配置 */
   async _readBaud() {
     try {
       const r = await protocol.configGet(['uart']);
       const u = (r && r.uart) || {};
-      return u.baud_rate || u.baud || 115200;
+      return u.uart_baudrate || u.baud_rate || u.baud || 115200;
     } catch (e) {
       return 115200;
     }
@@ -227,37 +215,24 @@ Page(Object.assign({}, core.shared, {
   /** 记录改前值；改不了就直接放弃自动切换，避免压测结论建立在错误链路上 */
   async _applyLoopback() {
     const peer = this.data.peer;
-    this._loopbackOriginal = null;
-    this._loopbackTouched = false;
+    this._restore = null;
     if (peer === 'keep') return { ok: true, note: '未改动设备回环' };
-
-    const original = await this._readLoopback();
-    this._loopbackOriginal = original;
-    const want = peer === 'device';
     try {
-      await protocol.dataLoopback(want);
-      this._loopbackTouched = true;
-      return { ok: true, note: '回环已设为 ' + (want ? 'on' : 'off') };
+      this._restore = await loopback.begin({ ble, protocol }, peer === 'device');
+      return { ok: true, note: '回环已设为 ' + (peer === 'device' ? 'on' : 'off') };
     } catch (e) {
       return { ok: false, note: '回环设置失败：' + describe(e).text };
     }
   },
 
   async _restoreLoopback() {
-    if (!this._loopbackTouched) return '未改动';
-    const target = this._loopbackOriginal;
+    if (!this._restore) return '未改动';
     try {
-      if (target === null || target === undefined) {
-        // 读不到原值：保守地关掉，避免残留回环污染 UART 数据面
-        await protocol.dataLoopback(false);
-        return '已还原（原值未知→off）';
-      }
-      await protocol.dataLoopback(!!target);
-      return '已还原为 ' + (target ? 'on' : 'off');
+      return await this._restore();
     } catch (e) {
       return '还原失败：' + describe(e).text;
     } finally {
-      this._loopbackTouched = false;
+      this._restore = null;
     }
   },
 
@@ -336,60 +311,59 @@ Page(Object.assign({}, core.shared, {
   },
 
   async onStart() {
-    if (this.data.running || this._anyRunning()) return;
-
-    // 波形前置检查：帧数×帧长 与 data_pipe 深度的关系，提前提示可能的丢帧
-    const link = await this._autoLink();
-    if (!link.ok) return;
-
-    const lb = await this._applyLoopback();
-    this._log(lb.note);
-    if (!lb.ok && this.data.peer !== 'keep') {
-      wx.showModal({ title: '回环设置失败', content: lb.note + '\n\n压测已取消。', showCancel: false });
-      return;
-    }
-
-    this._baud = await this._readBaud();
-
-    const payloadLen = Math.max(0, this.data.frameLen - P.FRAME_OVERHEAD);
-    const cfg = {
-      mode: this.data.mode,
-      frames: this.data.frames,
-      payloadLen: payloadLen,
-      rate: this.data.rate,
-      runId: this._runId,
-      label: this.data.mode + '/' + this.data.peer,
-    };
-
-    this._logs = [];
-    this.setData({
-      running: true,
-      busy: true,
-      reportText: '',
-      reportJson: '',
-      verdict: '',
-      verdictKind: '',
-      progress: { sent: 0, received: 0, duplicates: 0, seqGaps: 0, crcErrors: 0, elapsedMs: 0, settle: 'pending' },
-      progressText: '启动中…',
-    });
+    if (this.data.busy || this.data.linking || this._anyRunning()) return;
+    this.setData({ busy: true });
     this._setGlobalRunning(true);
-
-    const run = S.createRun(cfg, this._makeIo(), {
-      onProgress: (s) => this._onProgress(s),
-      onLog: (l) => this._log(l),
-    });
-    this._run = run;
-
     let rep = null;
+    let restoreNote;
     try {
-      rep = await run.start();
+      const link = await this._autoLink();
+      if (!link.ok || this._unloaded) return;
+      const lb = await this._applyLoopback();
+      this._log(lb.note);
+      if (!lb.ok) {
+        wx.showModal({ title: '回环设置失败', content: lb.note + '\n\n压测已取消。', showCancel: false });
+        return;
+      }
+      if (this._unloaded) return;
+      this._baud = await this._readBaud();
+      if (this._unloaded) return;
+
+      const payloadLen = Math.max(0, this.data.frameLen - P.FRAME_OVERHEAD);
+      const cfg = {
+        mode: this.data.mode,
+        frames: this.data.frames,
+        payloadLen: payloadLen,
+        rate: this.data.rate,
+        runId: this._runId,
+        label: this.data.mode + '/' + this.data.peer,
+      };
+
+      this._logs = [];
+      this.setData({
+        running: true,
+        busy: true,
+        reportText: '',
+        reportJson: '',
+        verdict: '',
+        verdictKind: '',
+        progress: { sent: 0, received: 0, duplicates: 0, seqGaps: 0, crcErrors: 0, elapsedMs: 0, settle: 'pending' },
+        progressText: '启动中…',
+      });
+      this._run = S.createRun(cfg, this._makeIo(), {
+        onProgress: (s) => this._onProgress(s),
+        onLog: (l) => this._log(l),
+      });
+      rep = await this._run.start();
     } catch (e) {
       this._log('压测异常：' + describe(e).text);
+    } finally {
+      restoreNote = await this._restoreLoopback();
+      this._log(restoreNote);
+      this._setGlobalRunning(false);
+      if (!this._unloaded) this.setData({ busy: false });
     }
-
-    const restoreNote = await this._restoreLoopback();
-    this._log(restoreNote);
-    this._setGlobalRunning(false);
+    if (this._unloaded) return;
 
     if (!rep) {
       this.setData({ running: false, busy: false, progressText: '压测异常结束' });
@@ -398,6 +372,7 @@ Page(Object.assign({}, core.shared, {
     }
 
     rep.loopbackNote = restoreNote;
+    if (restoreNote.indexOf('还原失败') === 0) rep.verdict = 'FAIL';
     const text = this._formatReport(rep);
     this.setData({
       running: false,
